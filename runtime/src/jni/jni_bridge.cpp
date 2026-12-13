@@ -5371,6 +5371,8 @@ std::uint64_t JniBridge::Impl::Dispatch(std::uint64_t* frame, std::uint64_t* sta
     // them. A call that arrives from a guest thread (a Java method the guest
     // called, coming back in) nests on that thread's machine: it is executing
     // there and cannot be handed to anybody else.
+    // ponytail: audio diagnostics, time each Java to guest native call.
+    const auto native_t0 = std::chrono::steady_clock::now();
     std::uint32_t r0 = 0;
     std::uint32_t r1 = 0;
     A32Machine* const current = CurrentGuestMachine();
@@ -5399,6 +5401,14 @@ std::uint64_t JniBridge::Impl::Dispatch(std::uint64_t* frame, std::uint64_t* sta
 
     // Java reads an array argument as soon as this method returns, so what the
     // guest wrote into its copy has to be in Java's own object by then.
+    {
+        const auto native_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                   std::chrono::steady_clock::now() - native_t0).count();
+        if (native_us > 5000 && LogAllowed("native-timing", 300)) {
+            ARMBAT_LOG_INFO("Armbat", "native: 0x%08x %s took %lld us", entry, signature.c_str(),
+                            static_cast<long long>(native_us));
+        }
+    }
     FlushFrameMirrors(frame_base);
 
     // Java reads a direct buffer as soon as this method returns, so anything the
