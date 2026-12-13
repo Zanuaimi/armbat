@@ -42,6 +42,23 @@ object GuestAudio {
         }
     }
 
+    private val big = java.util.Collections.newSetFromMap(java.util.WeakHashMap<AudioTrack, Boolean>())
+
+    /**
+     * Called for a stream track built with a buffer four times the size the
+     * archive asked for. The start threshold goes back to the size it asked for,
+     * or the mixer, which primes only that much, would never start the track.
+     */
+    @JvmStatic
+    fun enlarged(track: Any?) {
+        if (track !is AudioTrack) return
+        synchronized(big) { big.add(track) }
+        try {
+            track.setStartThresholdInFrames(track.bufferCapacityInFrames / 4)
+        } catch (failure: Throwable) {
+        }
+    }
+
     private val lastLog = java.util.WeakHashMap<AudioTrack, Long>()
 
     // ponytail: audio diagnostics, one line per track every 2 s.
@@ -64,6 +81,7 @@ object GuestAudio {
     private fun repair(track: AudioTrack) {
         try {
             if (track.state != AudioTrack.STATE_INITIALIZED) return
+            if (synchronized(big) { track in big }) return
             val capacity = track.bufferCapacityInFrames
             if (capacity <= 4 || capacity % 4 == 0) return
             val threshold = track.startThresholdInFrames

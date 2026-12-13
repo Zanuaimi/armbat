@@ -133,6 +133,7 @@ JNIEnv* HostEnv() {
 // the object the guest just called, right after the call returned.
 jclass g_audio_helper = nullptr;
 jmethodID g_audio_adjust = nullptr;
+jmethodID g_audio_enlarged = nullptr;
 
 void ApplyAudioTrackFix(JNIEnv* env, jobject receiver) {
     env->CallStaticVoidMethod(g_audio_helper, g_audio_adjust, receiver);
@@ -4535,6 +4536,19 @@ struct JniBridge::Impl {
         if (translated != nullptr) {
             values[0].l = translated;
         }
+        // ponytail: the game's mixer refills later than its 80 ms track holds, so a
+        // stream AudioTrack gets a buffer four times the size it asked for. Latency
+        // grows; drop this if a larger buffer does not stop the underruns.
+        bool enlarge = false;
+        if (g_audio_enlarged != nullptr && values.size() >= 6 && ref.signature.rfind("(IIIIII", 0) == 0) {
+            jclass klass = env->FindClass("android/media/AudioTrack");
+            enlarge = klass != nullptr && env->IsSameObject(klass, type) && values[5].i == 1 &&
+                      values[4].i > 0 && values[4].i < (1 << 20);
+            if (enlarge) {
+                values[4].i *= 4;
+            }
+            if (klass != nullptr) env->DeleteLocalRef(klass);
+        }
         jclass created_type = type;
         jmethodID constructor = ref.method;
         GuestDexLoaderConstructor(type, ref, &created_type, &constructor);
@@ -4542,6 +4556,10 @@ struct JniBridge::Impl {
             env->NewObjectA(created_type, constructor, values.empty() ? nullptr : values.data());
         if (translated != nullptr) {
             env->DeleteLocalRef(translated);
+        }
+        if (enlarge && created != nullptr) {
+            env->CallStaticVoidMethod(g_audio_helper, g_audio_enlarged, created);
+            if (env->ExceptionCheck()) env->ExceptionClear();
         }
         current_call = previous;
         call.Return(Handle(env, created));
@@ -5521,6 +5539,7 @@ std::string JniBridge::RegisterExports(JNIEnv* env, jobject loader) {
         if (adjust != nullptr) {
             g_audio_helper = static_cast<jclass>(env->NewGlobalRef(helper));
             g_audio_adjust = adjust;
+            g_audio_enlarged = env->GetStaticMethodID(helper, "enlarged", "(Ljava/lang/Object;)V");
         }
         env->DeleteLocalRef(helper);
     }
