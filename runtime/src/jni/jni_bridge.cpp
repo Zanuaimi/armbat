@@ -3431,6 +3431,28 @@ struct JniBridge::Impl {
 
     template <typename T>
     static void RefreshElements(JNIEnv* env, jobject array, jsize length, void* target) {
+        // ponytail: audio diagnostics. Byte/short arrays of audio-buffer size
+        // (bounded so a bitmap-sized array never pays for the compare); count
+        // what the refresh overwrites in a block the guest holds.
+        if constexpr (sizeof(T) <= 2) {
+            if (length >= 256 && length <= 65536) {
+                thread_local std::vector<T> fresh;
+                fresh.resize(static_cast<std::size_t>(length));
+                HostGetArrayRegion<T>(env, static_cast<jarray>(array), 0, length, fresh.data());
+                const T* held = static_cast<const T*>(target);
+                jsize changed = 0;
+                for (jsize i = 0; i < length; ++i) {
+                    changed += held[i] != fresh[static_cast<std::size_t>(i)];
+                }
+                if (changed != 0 && LogAllowed("audio-refresh", 200)) {
+                    ARMBAT_LOG_INFO("Armbat",
+                                    "audio: refresh overwrote %d of %d elements (elem=%zu bytes) in a held block",
+                                    changed, length, sizeof(T));
+                }
+                std::memcpy(target, fresh.data(), static_cast<std::size_t>(length) * sizeof(T));
+                return;
+            }
+        }
         HostGetArrayRegion<T>(env, static_cast<jarray>(array), 0, length,
                               static_cast<T*>(target));
     }
@@ -3554,6 +3576,12 @@ struct JniBridge::Impl {
             // Java's object is what a later flush must not be overwritten with.
             MarkMirrorClean(call.Arg(1));
         }
+        if constexpr (sizeof(T) <= 2) {
+            if (length >= 256 && length <= 65536 && LogAllowed("audio-get", 200)) {
+                ARMBAT_LOG_INFO("Armbat", "audio: Get elements block=0x%x length=%d elem=%zu",
+                                block, length, sizeof(T));
+            }
+        }
         // The pointer is handed out as a copy, so it has to keep following the
         // array: see ElementsAlias.
         if (length > 0) {
@@ -3575,6 +3603,13 @@ struct JniBridge::Impl {
             return;
         }
         const std::uint32_t mode = call.Arg(3);
+        if constexpr (sizeof(T) <= 2) {
+            const jsize size = array != nullptr ? env->GetArrayLength(array) : 0;
+            if (size >= 256 && size <= 65536 && LogAllowed("audio-release", 200)) {
+                ARMBAT_LOG_INFO("Armbat", "audio: Release elements block=0x%x length=%d mode=%u",
+                                block, size, mode);
+            }
+        }
         if (mode != JNI_ABORT && array != nullptr) {
             const jsize length = env->GetArrayLength(array);
             const std::uint64_t bytes = static_cast<std::uint64_t>(length) * sizeof(T);

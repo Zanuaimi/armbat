@@ -38,6 +38,26 @@ object GuestAudio {
         for (path in found) {
             val track = follow(receiver, path) as? AudioTrack ?: continue
             repair(track)
+            log(track)
+        }
+    }
+
+    private val lastLog = java.util.WeakHashMap<AudioTrack, Long>()
+
+    // ponytail: audio diagnostics, one line per track every 2 s.
+    private fun log(track: AudioTrack) {
+        try {
+            val now = android.os.SystemClock.elapsedRealtime()
+            synchronized(lastLog) {
+                if (now - (lastLog[track] ?: 0L) < 2000) return
+                lastLog[track] = now
+            }
+            ArmbatLog.i(TAG, "audio: track rate=${track.sampleRate} ch=${track.channelCount} " +
+                "fmt=${track.audioFormat} state=${track.playState} cap=${track.bufferCapacityInFrames} " +
+                "size=${track.bufferSizeInFrames} start=${track.startThresholdInFrames} " +
+                "underruns=${track.underrunCount} head=${track.playbackHeadPosition} " +
+                "perf=${track.performanceMode}")
+        } catch (failure: Throwable) {
         }
     }
 
