@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <sys/mman.h>
 #include <sys/uio.h>
 #include <sys/stat.h>
@@ -4077,8 +4078,10 @@ struct JniBridge::Impl {
     void InvokeCall(HleCall& call, char result, bool is_static, bool nonvirtual,
                     jobject object, jobject type, jmethodID method, jvalue* args,
                     const char* result_descriptor = nullptr) {
+        const auto t0 = std::chrono::steady_clock::now();
         InvokeCallRaw(call, result, is_static, nonvirtual, object, type, method, args,
                       result_descriptor);
+        const auto t1 = std::chrono::steady_clock::now();
         if ((result == 'F' || result == 'I') && !is_static && object != nullptr &&
             HostEnv()->ExceptionCheck()) {
             std::uint32_t answer = 0;
@@ -4091,6 +4094,14 @@ struct JniBridge::Impl {
         // unknown state, and JNI reads are not allowed with it pending anyway.
         if (!HostEnv()->ExceptionCheck()) {
             RefreshAliases();
+            // ponytail: audio diagnostics, time the call and the refresh that follows.
+            const auto t2 = std::chrono::steady_clock::now();
+            const auto call_us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+            const auto refresh_us = std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count();
+            if ((call_us > 5000 || refresh_us > 2000) && LogAllowed("audio-timing", 300)) {
+                ARMBAT_LOG_INFO("Armbat", "audio: java call %lld us, alias refresh %lld us",
+                                static_cast<long long>(call_us), static_cast<long long>(refresh_us));
+            }
             // The only moment a stream track accepts a start threshold is between
             // the call that built it and the call that starts it, so every guest
             // to Java call gets checked while the helper is present.
