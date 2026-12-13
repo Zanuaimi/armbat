@@ -229,9 +229,12 @@ class GuestLauncher(private val host: Activity) {
                 Proxy.newProxyInstance(
                     WindowManager::class.java.classLoader,
                     arrayOf(WindowManager::class.java),
-                    GuestWindowHandler(base, guestDisplay) {
-                        (baseContext as? Activity)?.window?.decorView?.windowToken
-                    },
+                    GuestWindowHandler(
+                        base,
+                        guestDisplay,
+                        { (baseContext as? Activity)?.window?.decorView?.windowToken },
+                        baseContext.packageName,
+                    ),
                 ) as WindowManager
             }.onFailure {
                 ArmbatLog.i(TAG, "guest window manager failed: $it")
@@ -920,6 +923,7 @@ class GuestLauncher(private val host: Activity) {
         private val base: WindowManager,
         private val guestDisplay: Display,
         private val token: () -> IBinder?,
+        private val hostPackage: String,
     ) : InvocationHandler {
         override fun invoke(proxy: Any, method: Method, args: Array<out Any?>?): Any? {
             val arguments: Array<Any?> = args?.map { it }?.toTypedArray() ?: emptyArray()
@@ -947,6 +951,12 @@ class GuestLauncher(private val host: Activity) {
                 if (params != null && params.token == null) {
                     params.token = token()
                 }
+                // A toast's window carries the guest's package. The platform
+                // checks it against this process's uid and, from Android 17,
+                // throws SecurityException (Gun Bros 2 died on its first toast).
+                if (params != null) {
+                    useHostPackage(params)
+                }
             }
             val target = runCatching {
                 base.javaClass.getMethod(method.name, *method.parameterTypes)
@@ -959,7 +969,26 @@ class GuestLauncher(private val host: Activity) {
             try {
                 return target.invoke(base, *arguments)
             } catch (error: InvocationTargetException) {
-                throw error.targetException
+                // Last resort: a window the platform refuses costs the guest that
+                // view instead of the process.
+                val cause = error.targetException
+                if (method.name == "addView" && isRefusedWindow(cause)) {
+                    ArmbatLog.i(TAG, "guest window refused: $cause")
+                    return null
+                }
+                throw cause
+            }
+        }
+
+        private fun isRefusedWindow(error: Throwable): Boolean =
+            generateSequence(error) { it.cause }.any { it is SecurityException }
+
+        private fun useHostPackage(params: WindowManager.LayoutParams) {
+            runCatching {
+                val field = WindowManager.LayoutParams::class.java.getField("packageName")
+                if (field.get(params) != hostPackage) {
+                    field.set(params, hostPackage)
+                }
             }
         }
     }
@@ -968,7 +997,7 @@ class GuestLauncher(private val host: Activity) {
         Proxy.newProxyInstance(
             WindowManager::class.java.classLoader,
             arrayOf(WindowManager::class.java),
-            GuestWindowHandler(host.windowManager, screen) { hostToken },
+            GuestWindowHandler(host.windowManager, screen, { hostToken }, host.packageName),
         ) as WindowManager
     }.onFailure {
         // Blowing up here used to be invisible and only cost the guest its
