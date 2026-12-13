@@ -3585,10 +3585,7 @@ struct JniBridge::Impl {
         }
         // The pointer is handed out as a copy, so it has to keep following the
         // array: see ElementsAlias.
-        // ponytail: experiment, audio-sized byte arrays are not re-synced after Java calls.
-        // Drop this if the underruns do not change.
-        const bool audio_sized = sizeof(T) == 1 && length >= 256 && length <= 65536;
-        if (length > 0 && !audio_sized) {
+        if (length > 0) {
             TrackAlias<T>(env, array, block, length, bytes);
         }
         if (call.Arg(2) != 0) {
