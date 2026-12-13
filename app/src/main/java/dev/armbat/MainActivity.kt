@@ -33,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -58,8 +59,11 @@ class MainActivity : ComponentActivity() {
     private sealed interface Screen {
         data object Home : Screen
         data class Details(val app: ApkInfo) : Screen
+        data class PackageSettings(val app: ApkInfo) : Screen
         data object Settings : Screen
-        data class SilenceEdit(val app: ApkInfo) : Screen
+        // The editor belongs to whatever opened it: the info screen before this
+        // menu existed, the package's own settings now.
+        data class SilenceEdit(val app: ApkInfo, val back: Screen = Details(app)) : Screen
         data object About : Screen
         data object Apps : Screen
     }
@@ -79,6 +83,13 @@ class MainActivity : ComponentActivity() {
 
     /** An archive handed over by another application, consumed by [Shell]. */
     private var pendingImport by mutableStateOf<Uri?>(null)
+
+    /**
+     * An archive the shell has been asked to start from outside itself: the dev
+     * hook over adb, or a shortcut pinned on the phone's home screen. Consumed
+     * once the library it names is loaded.
+     */
+    private var launchRequest by mutableStateOf<String?>(null)
 
     /** Where the boot screen is while [GuestLauncher] prepares an archive. */
     private var launchStage by mutableStateOf(LaunchStage.PREPARE)
@@ -133,10 +144,11 @@ class MainActivity : ComponentActivity() {
         // was started for is dropped with the request.
         intent?.let { request ->
             if (request.action == ACTION_CLOSE) {
-                request.removeExtra("launch")
+                request.removeExtra(EXTRA_LAUNCH)
                 request.action = null
             }
         }
+        launchRequest = intent?.getStringExtra(EXTRA_LAUNCH)
         // Only on a fresh start: after a recreation the view intent is still
         // attached, and importing the same archive twice is exactly what the
         // library refuses.
@@ -152,6 +164,14 @@ class MainActivity : ComponentActivity() {
         if (intent.action == ACTION_CLOSE) {
             closeGuest()
             return
+        }
+        // A shortcut on the phone's home screen starts this activity again while
+        // it already exists; the archive it names is handed to the shell the same
+        // way a start from adb is. The extra is taken off the intent after each
+        // request, so a recreation does not start the same archive twice.
+        intent.getStringExtra(EXTRA_LAUNCH)?.let { target ->
+            intent.removeExtra(EXTRA_LAUNCH)
+            launchRequest = target
         }
         pendingImport = viewArchive(intent)
     }
@@ -282,6 +302,25 @@ class MainActivity : ComponentActivity() {
         super.finishFromChild(child)
     }
 
+    /**
+     * The answer to a guest request that left the container.
+     *
+     * The platform knows only this activity as the requester (see
+     * GuestLauncher), so results from the document picker, the camera or any
+     * other external screen arrive here; the launcher maps the code back to the
+     * guest that asked and calls its onActivityResult. Codes the container did
+     * not issue stay with the platform.
+     */
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (::guest.isInitialized &&
+            guest.onHostActivityResult(requestCode, resultCode, data)
+        ) {
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
     @Suppress("DEPRECATION")
     override fun startActivityFromChild(child: Activity, intent: Intent, requestCode: Int) {
         if (guest.startGuestActivity(intent, requestCode)) {
@@ -310,7 +349,7 @@ class MainActivity : ComponentActivity() {
      * the same archive again the moment it is composed.
      */
     private fun showLibrary() {
-        intent?.removeExtra("launch")
+        intent?.removeExtra(EXTRA_LAUNCH)
         setContent { Shell() }
     }
 
@@ -332,7 +371,7 @@ class MainActivity : ComponentActivity() {
      * the library is what the next start shows.
      */
     private fun closeGuest() {
-        intent?.removeExtra("launch")
+        intent?.removeExtra(EXTRA_LAUNCH)
         if (!guest.isRunning()) {
             // The notification outlived its guest only if the session was already
             // gone; there is nothing to close.
@@ -357,13 +396,21 @@ class MainActivity : ComponentActivity() {
         var busy by remember { mutableStateOf(false) }
         var running by remember { mutableStateOf<String?>(null) }
         var notice by remember { mutableStateOf<Notice?>(null) }
+        // The long-press menu: the tile it belongs to and where that tile sits
+        // in the window, so the panel opens next to the icon.
+        var menuApp by remember { mutableStateOf<ApkInfo?>(null) }
+        var menuAnchor by remember { mutableStateOf(Rect.Zero) }
+        // The archive a confirmation is being asked about; null is no question.
+        var deleteApp by remember { mutableStateOf<ApkInfo?>(null) }
         var launchError by remember { mutableStateOf("") }
         var waitingForPermission by remember { mutableStateOf<ApkInfo?>(null) }
         var localeTag by remember { mutableStateOf(AppLocale.current(context)) }
         var logLevel by remember { mutableStateOf(ArmbatLog.level()) }
         var widescreen by remember { mutableStateOf(GuestScreen.widescreen(context)) }
+        var standalone by remember { mutableStateOf(LaunchMode.standalone(context)) }
         var resolution by remember { mutableStateOf(GuestScreen.resolution(context, null)) }
         var screenRate by remember { mutableStateOf(GuestScreen.refreshRate(context, null)) }
+        var imageMode by remember { mutableStateOf(GuestImage.mode(context)) }
         // Data import: the two files a game needs besides its own archive, which
         // a current platform no longer lets a file manager place by hand.
         var zipQueue by remember { mutableStateOf<List<Pair<Uri, String>>>(emptyList()) }
@@ -485,21 +532,7 @@ class MainActivity : ComponentActivity() {
          * answer through its own checks.
          */
         fun missingPermissions(apkPath: String): Array<String> =
-            guest.requestablePermissions(apkPath)
-                .filter { name ->
-                    runCatching {
-                        this@MainActivity.packageManager.getPermissionInfo(name, 0)
-                            .protectionLevel and
-                            android.content.pm.PermissionInfo.PROTECTION_DANGEROUS != 0
-                    }.getOrDefault(false)
-                }
-                .filter {
-                    androidx.core.content.ContextCompat.checkSelfPermission(
-                        this@MainActivity,
-                        it,
-                    ) != android.content.pm.PackageManager.PERMISSION_GRANTED
-                }
-                .toTypedArray()
+            GuestPermissions.missing(this@MainActivity, guest, apkPath)
 
         fun startGuest(app: ApkInfo) {
             // Preparing an archive rewrites the extracted dex and rebinds its
@@ -509,6 +542,13 @@ class MainActivity : ComponentActivity() {
             // here for the same start (a recomposition restarts the effect), and
             // a tap during a start is the same story.
             if (running != null) {
+                return
+            }
+            // Standalone: the archive gets an activity and a task of its own
+            // (see GuestActivity). The library stays behind in its own task, so
+            // no shell of it is on screen under the guest.
+            if (LaunchMode.standalone(this@MainActivity)) {
+                GuestActivity.start(this@MainActivity, app.path, app.label, app.iconPath)
                 return
             }
             launchError = ""
@@ -553,6 +593,25 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        /**
+         * Asks the system launcher for a shortcut on the phone's own home
+         * screen. The launcher owns that screen, so the container cannot draw
+         * the icon itself: the platform shows its own confirmation instead.
+         */
+        fun pinShortcut(app: ApkInfo) {
+            scope.launch {
+                val pinned = withContext(Dispatchers.IO) {
+                    Shortcuts.pin(this@MainActivity, app)
+                }
+                if (!pinned) {
+                    notice = Notice(
+                        title = context.getString(R.string.shortcut_title),
+                        text = context.getString(R.string.shortcut_unsupported),
+                    )
+                }
+            }
+        }
+
         permission = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestMultiplePermissions(),
         ) { granted ->
@@ -578,11 +637,20 @@ class MainActivity : ComponentActivity() {
                 return@LaunchedEffect
             }
             refresh()
-            // Dev hook: `am start -e launch <package>` starts an application
-            // without a tap, which is how the launcher is checked over adb.
-            val target = intent?.getStringExtra("launch") ?: return@LaunchedEffect
-            val app = apps.firstOrNull { it.packageName == target } ?: return@LaunchedEffect
-            run(app)
+        }
+
+        // Dev hook and pinned shortcut: `am start -e launch <package>` and a home
+        // screen icon both name an archive instead of a tap. The request waits
+        // for the library scan and is dropped once it was answered, so a
+        // recomposition never starts the same archive twice.
+        LaunchedEffect(storageReady, launchRequest, apps) {
+            if (!storageReady || apps.isEmpty()) {
+                return@LaunchedEffect
+            }
+            val target = launchRequest ?: return@LaunchedEffect
+            launchRequest = null
+            intent?.removeExtra(EXTRA_LAUNCH)
+            apps.firstOrNull { it.packageName == target }?.let { run(it) }
         }
 
         // The launcher is the only place the container is shown, so a start of
@@ -711,8 +779,9 @@ class MainActivity : ComponentActivity() {
          *
          * A game reads its cache through paths the container maps, so the four
          * destinations are the four layouts that occur in the wild. The first
-         * one keeps the archive's own `Android/obb` and `Android/data` prefixes
-         * intact, which is how a cache is usually shipped.
+         * one is the shared tree: the archive usually wraps its dump in a folder
+         * of its own, so [GuestData.shared] finds the `Android/obb` or
+         * `Android/data` part wherever it sits and drops everything above it.
          */
         suspend fun unpack(uri: Uri, name: String) {
             val app = zipApp
@@ -740,6 +809,12 @@ class MainActivity : ComponentActivity() {
             directory.mkdirs()
             dataName = name
             dataPercent = 0
+            // The shared tree is the archive's own Android/obb and Android/data
+            // layout, one folder deep or not; the other placements are a folder
+            // the user picked, and an archive that names a path of its own there
+            // is kept exactly as it is.
+            val place: (String) -> String =
+                if (zipTarget == GuestData.Target.ROOT) GuestData::shared else { name -> name }
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     val input = context.contentResolver.openInputStream(uri)
@@ -750,6 +825,7 @@ class MainActivity : ComponentActivity() {
                             directory,
                             expected,
                             cancelled = { !isActive },
+                            place = place,
                         ) { percent -> dataPercent = percent }
                     }
                 }.getOrNull()
@@ -854,10 +930,11 @@ class MainActivity : ComponentActivity() {
 
         BackHandler(enabled = screen != Screen.Home) {
             screen = when (val current = screen) {
-                is Screen.SilenceEdit -> Screen.Details(current.app)
+                is Screen.SilenceEdit -> current.back
                 else -> Screen.Home
             }
         }
+        BackHandler(enabled = menuApp != null) { menuApp = null }
         BackHandler(enabled = notice != null) { notice = null }
         // A running copy is the newest thing on screen, so the back key stops it
         // before it dismisses anything underneath.
@@ -880,7 +957,10 @@ class MainActivity : ComponentActivity() {
                             busy = busy,
                             message = launchError,
                             onLaunch = { run(it) },
-                            onDetails = { screen = Screen.Details(it) },
+                            onMenu = { app, anchor ->
+                                menuAnchor = anchor
+                                menuApp = app
+                            },
                             onAddApk = { picker.launch(arrayOf("*/*")) },
                             onAddData = { dataPicker.launch(arrayOf("*/*")) },
                             onSettings = { screen = Screen.Settings },
@@ -892,15 +972,16 @@ class MainActivity : ComponentActivity() {
                             launching = running == current.app.path,
                             launchError = launchError,
                             onLaunch = { run(current.app) },
-                            onSilence = { screen = Screen.SilenceEdit(current.app) },
-                            onDelete = {
-                                scope.launch {
-                                    busy = true
-                                    withContext(Dispatchers.IO) { library.delete(current.app) }
-                                    busy = false
-                                    screen = Screen.Home
-                                    refresh()
-                                }
+                            onDelete = { deleteApp = current.app },
+                        )
+
+                        is Screen.PackageSettings -> PackageSettingsScreen(
+                            app = current.app,
+                            onSilence = {
+                                screen = Screen.SilenceEdit(
+                                    current.app,
+                                    back = Screen.PackageSettings(current.app),
+                                )
                             },
                         )
 
@@ -908,8 +989,10 @@ class MainActivity : ComponentActivity() {
                             localeTag = localeTag,
                             logLevel = logLevel,
                             widescreen = widescreen,
+                            standalone = standalone,
                             resolution = resolution,
                             refreshRate = screenRate,
+                            imageMode = imageMode,
                             channel = channel,
                             version = version,
                             updateStatus = updateStatus,
@@ -925,6 +1008,10 @@ class MainActivity : ComponentActivity() {
                                 widescreen = on
                                 GuestScreen.setWidescreen(this@MainActivity, on)
                             },
+                            onStandalone = { on ->
+                                standalone = on
+                                LaunchMode.setStandalone(this@MainActivity, on)
+                            },
                             onResolution = { picked ->
                                 resolution = picked
                                 GuestScreen.setResolution(this@MainActivity, null, picked)
@@ -932,6 +1019,10 @@ class MainActivity : ComponentActivity() {
                             onRefreshRate = { hz ->
                                 screenRate = hz
                                 GuestScreen.setRefreshRate(this@MainActivity, null, hz)
+                            },
+                            onImageMode = { picked ->
+                                imageMode = picked
+                                GuestImage.setMode(this@MainActivity, picked)
                             },
                             onChannel = { picked ->
                                 channel = picked
@@ -952,7 +1043,7 @@ class MainActivity : ComponentActivity() {
                         is Screen.SilenceEdit -> SilenceEditorScreen(
                             packageName = current.app.packageName,
                             title = current.app.label,
-                            onDone = { screen = Screen.Details(current.app) },
+                            onDone = { screen = current.back },
                         )
 
                         Screen.About -> AboutScreen(
@@ -964,7 +1055,47 @@ class MainActivity : ComponentActivity() {
                             apps = apps,
                             running = running,
                             onLaunch = { run(it) },
-                            onDetails = { screen = Screen.Details(it) },
+                            onMenu = { app, anchor ->
+                                menuAnchor = anchor
+                                menuApp = app
+                            },
+                        )
+                    }
+
+                    // The menu a held tile opens. Each entry closes it first, so
+                    // the panel never floats over the screen it switched to.
+                    menuApp?.let { app ->
+                        AppContextMenu(
+                            app = app,
+                            anchor = menuAnchor,
+                            onInfo = { screen = Screen.Details(app) },
+                            onSettings = { screen = Screen.PackageSettings(app) },
+                            onShortcut = { pinShortcut(app) },
+                            onDelete = { deleteApp = app },
+                            onDismiss = { menuApp = null },
+                        )
+                    }
+
+                    // Deleting removes the archive, not the game's data: a save
+                    // is the one thing the container cannot get back.
+                    deleteApp?.let { app ->
+                        ConfirmDialog(
+                            title = context.getString(R.string.delete_confirm_title),
+                            text = context.getString(R.string.delete_confirm_detail, app.label),
+                            confirm = context.getString(R.string.delete),
+                            onConfirm = {
+                                deleteApp = null
+                                scope.launch {
+                                    busy = true
+                                    withContext(Dispatchers.IO) { library.delete(app) }
+                                    busy = false
+                                    // Every screen that names the archive is
+                                    // about a file that no longer exists.
+                                    screen = Screen.Home
+                                    refresh()
+                                }
+                            },
+                            onDismiss = { deleteApp = null },
                         )
                     }
 
@@ -1039,6 +1170,12 @@ class MainActivity : ComponentActivity() {
     companion object {
         /** What the notification's close button asks this activity to do. */
         const val ACTION_CLOSE = "dev.armbat.CLOSE"
+
+        /**
+         * The package an outside start asks the shell to run: the dev hook's
+         * extra and the intent a pinned home-screen shortcut carries.
+         */
+        const val EXTRA_LAUNCH = "launch"
 
         /**
          * How much room an expansion file or an archive needs on top of its own

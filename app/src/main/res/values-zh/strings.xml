@@ -7,12 +7,24 @@
     <string name="empty_hint">添加 APK 以开始。</string>
 
     <string name="settings">设置</string>
+    <string name="section_general">通用</string>
+    <string name="section_display">显示</string>
+    <string name="section_app">此应用</string>
+    <string name="section_updates">更新</string>
+    <string name="section_about">关于</string>
     <string name="language">语言</string>
     <string name="language_system">跟随系统</string>
     <string name="apps">应用</string>
     <string name="about">关于</string>
     <string name="version_label">版本</string>
     <string name="about_description">在 64 位 Android 上运行 32 位 ARM 应用。</string>
+    <string name="section_links">链接</string>
+    <string name="section_support">支持</string>
+    <string name="link_website">网站</string>
+    <string name="link_github">GitHub</string>
+    <string name="link_discord">Discord</string>
+    <string name="link_sponsor">赞助</string>
+    <string name="about_license">开源 · Apache-2.0</string>
     <string name="cancel">取消</string>
 
     <string name="launch">启动</string>
@@ -32,10 +44,10 @@
 
     <string name="size">大小</string>
     <string name="version">版本</string>
+    <string name="file">文件</string>
+    <string name="added">添加</string>
     <string name="libraries">库</string>
     <string name="none">无</string>
-    <string name="arm32_none_arm64">无（仅 ARM64）</string>
-    <string name="arm32_none_java">无（仅 JAVA）</string>
 
     <string name="error_read_apk">无法读取 APK</string>
     <string name="error_already_added">已添加</string>
@@ -68,17 +80,34 @@
     <string name="log_level_trace">全部</string>
 
     <string name="widescreen">宽屏</string>
-    <string name="widescreen_on">开 — 占满整个屏幕</string>
-    <string name="widescreen_off">关 — 保持应用原本的屏幕比例</string>
+    <string name="widescreen_on">开 - 占满整个屏幕</string>
+    <string name="widescreen_off">关 - 保持应用原本的屏幕比例</string>
+
+    <string name="own_window">独立窗口</string>
+    <string name="own_window_on">开 - 应用在自己的任务中运行，关闭后返回书库</string>
+    <string name="own_window_off">关 - 应用在启动器内打开</string>
+    <string name="error_app_running">已有应用在运行，请先关闭它。</string>
+    <string name="tap_to_close">点击关闭</string>
 
     <string name="screen_size">屏幕分辨率</string>
     <string name="refresh_rate">刷新率</string>
-    <string name="resolution_auto">自动 — 应用原本的屏幕</string>
-    <string name="resolution_native">原生 — %1$d × %2$d</string>
-    <string name="refresh_auto">自动 — 应用原本的帧率 (60 Hz)</string>
-    <string name="display_inherit">全局 — %1$s</string>
+    <string name="resolution_auto">自动 - 应用原本的屏幕</string>
+    <string name="resolution_native">原生 - %1$d × %2$d</string>
+    <string name="refresh_auto">自动 - 应用原本的帧率 (60 Hz)</string>
+    <string name="image_effect">后期处理 (ES 2.0+)</string>
+    <string name="image_effect_sharpen">锐化</string>
+    <string name="image_effect_off">关闭</string>
+    <string name="image_effect_smaa">SMAA</string>
+    <string name="gl_api_unknown">未知</string>
+    <string name="gl_api_es1">1.x</string>
+    <string name="gl_api_es2">2.0</string>
+    <string name="gl_api_es3">3.0 -> 2.0</string>
+    <string name="gl_api_mixed">1.x 和 2.0</string>
+    <string name="gl_api_archive">%1$s（来自 APK）</string>
+    <string name="display_inherit">全局 - %1$s</string>
 
     <string name="updates">更新</string>
+    <string name="update_check_now">检查更新</string>
     <string name="update_channel">更新通道</string>
     <string name="update_channel_release">正式版</string>
     <string name="update_channel_nightly">Nightly</string>
@@ -119,4 +148,13 @@
     <string name="data_empty_zip">%1$s 中没有可解压的内容</string>
     <string name="data_failed">无法复制 %1$s</string>
     <string name="data_no_space">%1$s 空间不足</string>
+
+    <!-- 长按图标打开的菜单。 -->
+    <string name="menu_delete">从设备删除</string>
+    <string name="menu_info">信息</string>
+    <string name="menu_shortcut">添加到主屏幕</string>
+    <string name="delete_confirm_title">从设备删除？</string>
+    <string name="delete_confirm_detail">%1$s 将从库中移除。其数据和存档仍保留在设备上。</string>
+    <string name="shortcut_title">主屏幕快捷方式</string>
+    <string name="shortcut_unsupported">系统启动器不支持固定快捷方式。</string>
 </resources>

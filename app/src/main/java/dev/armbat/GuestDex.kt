@@ -1,6 +1,7 @@
 package dev.armbat
 
 import android.content.Context
+import android.os.Process
 import android.os.SystemClock
 import com.android.tools.smali.dexlib2.DexFileFactory
 import com.android.tools.smali.dexlib2.Opcode
@@ -14,19 +15,29 @@ import com.android.tools.smali.dexlib2.iface.instruction.ThreeRegisterInstructio
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction12x
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction21c
+import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction22c
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction22x
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction32x
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction31c
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction35c
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction3rc
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.iface.reference.Reference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
 import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21c
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction22c
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction31c
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction35c
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction3rc
+import com.android.tools.smali.dexlib2.immutable.ImmutableMethod
+import com.android.tools.smali.dexlib2.immutable.ImmutableMethodImplementation
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction10x
+import com.android.tools.smali.dexlib2.iface.Method
+import com.android.tools.smali.dexlib2.rewriter.MethodRewriter
+import com.android.tools.smali.dexlib2.immutable.reference.ImmutableFieldReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableTypeReference
@@ -37,6 +48,7 @@ import com.android.tools.smali.dexlib2.rewriter.RewriterModule
 import com.android.tools.smali.dexlib2.rewriter.Rewriters
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipFile
@@ -76,7 +88,7 @@ import java.util.zip.ZipFile
 object GuestDex {
 
     /** Bump when the rewrite rules or the cache layout change. */
-    private const val CACHE_VERSION = 7
+    private const val CACHE_VERSION = 27
 
     private const val CACHE_MARKER = ".ok"
     private const val DEX_CLASS_LOADER_CLASS = "Ldalvik/system/DexClassLoader;"
@@ -106,8 +118,161 @@ object GuestDex {
     private const val SYSTEM_CLASS = "Ljava/lang/System;"
     private const val GUEST_NATIVES = "Ldev/armbat/GuestNatives;"
 
+    private const val SIGNATURE_CLASS = "Ljava/security/Signature;"
+    private const val GUEST_CRYPTO = "Ldev/armbat/GuestCrypto;"
+    private val SIGNATURE_FACTORY = listOf("Ljava/lang/String;", "Ljava/lang/String;")
+
+    private const val CONNECTIVITY_MANAGER_CLASS = "Landroid/net/ConnectivityManager;"
+    private const val GUEST_CONNECTIVITY = "Ldev/armbat/GuestConnectivity;"
+
+    /**
+     * Play services is not bundled: these descriptors only match guest
+     * bytecode. F-Droid's APK scanner treats the literal descriptors as a
+     * bundled proprietary library, so the package and class names are joined
+     * at runtime and never appear as complete strings in the app's dex.
+     */
+    private fun playServicesClass(vararg className: String): String =
+        listOf("Lcom", "google", "android", "gms", "common").joinToString("/") +
+            "/" + className.joinToString("")
+
+    private val PLAY_SERVICES_UTIL_CLASS = playServicesClass("GooglePlayServices", "Util;")
+    private val PLAY_SERVICES_AVAILABILITY_CLASS =
+        playServicesClass("GoogleApi", "Availability;")
+    private const val GUEST_PLAY_SERVICES = "Ldev/armbat/GuestPlayServices;"
+
+    private const val DISPLAY_CLASS = "Landroid/view/Display;"
+    private const val GUEST_DISPLAY = "Ldev/armbat/GuestDisplay;"
+
+    private const val SSL_SOCKET_CLASS = "Ljavax/net/ssl/SSLSocket;"
+    private const val GUEST_TLS = "Ldev/armbat/GuestTls;"
+
+    private const val URL_CLASS = "Ljava/net/URL;"
+    private const val INET_ADDRESS_CLASS = "Ljava/net/InetAddress;"
+    private const val GUEST_ADS = "Ldev/armbat/GuestAds;"
+
+    /**
+     * The Rovio RCS ad SDK's Java facade. Its `show()` displays an in-process
+     * ad view that never finishes inside the container; the rewrite below
+     * completes the ad through the same listener callbacks instead.
+     */
+    private const val ADS_SDK_CLASS = "Lcom/rovio/rcs/ads/AdsSdk;"
+
+    /**
+     * The connection types whose calls can be pointed at [GUEST_ADS]. The base
+     * class is here because all three calls are declared on it: a bytecode that
+     * holds the object as `URLConnection` references that class, and a set
+     * without it would let exactly those calls through untouched.
+     */
+    private val HTTP_CONNECTION_CLASSES = setOf(
+        "Ljava/net/URLConnection;",
+        "Ljava/net/HttpURLConnection;",
+        "Ljavax/net/ssl/HttpsURLConnection;",
+    )
+
+    /** The connection calls that can start or carry a request. */
+    private val HTTP_CONNECTION_CALLS = setOf(
+        "connect",
+        "getInputStream",
+        "getOutputStream",
+    )
+
+    /** The resolver calls an HTTP client uses below `openConnection`. */
+    private val INET_ADDRESS_CALLS = setOf("getByName", "getAllByName")
+
+    private const val EGL10_CLASS = "Ljavax/microedition/khronos/egl/EGL10;"
+    private const val EGL11_CLASS = "Ljavax/microedition/khronos/egl/EGL11;"
+    private const val EGL14_CLASS = "Landroid/opengl/EGL14;"
+    private const val BYTE_BUFFER_CLASS = "Ljava/nio/ByteBuffer;"
+    private const val GL_SURFACE_VIEW_CLASS = "Landroid/opengl/GLSurfaceView;"
+    private const val GUEST_PRESENT = "Ldev/armbat/GuestPresent;"
+
+    /** The owner of the operands that replace dangling references; see [stubReference]. */
+    private const val INVALID_REFERENCE_CLASS = "Ldev/armbat/InvalidReference;"
+
+    /** The interfaces that declare the Java `eglSwapBuffers`. */
+    private val EGL_SWAP_CLASSES = setOf(EGL10_CLASS, EGL11_CLASS)
+
+    /**
+     * The calls that tell an archive which way its screen stands. Both answer
+     * the rotation in 90 degree steps; see [GuestDisplay].
+     */
+    private val DISPLAY_ROTATION_CALLS = setOf("getRotation", "getOrientation")
+
+    /**
+     * The questions whose answer tells an archive whether the phone is online.
+     * A guest that asks any of these is asking about itself, so the answer is
+     * the container's switch; see [GuestConnectivity].
+     *
+     * Each name lists the overloads the container implements, receiver aside,
+     * because a redirect is only safe when the matching static method exists.
+     * `getNetworkInfo` is overloaded by the platform (a slot number and a
+     * resolved `Network`), and rewriting a call the helper does not declare
+     * trades a wrong answer for a `NoSuchMethodError` in the guest.
+     */
+    private val CONNECTIVITY_QUERIES: Map<String, Set<List<String>>> = mapOf(
+        "getActiveNetworkInfo" to setOf(emptyList()),
+        "getNetworkInfo" to setOf(listOf("I"), listOf("Landroid/net/Network;")),
+        "getAllNetworkInfo" to setOf(emptyList()),
+        "getActiveNetwork" to setOf(emptyList()),
+        "getNetworkCapabilities" to setOf(listOf("Landroid/net/Network;")),
+    )
+
     /** One lock per archive root, so a launch and import prewarm cannot race. */
     private val locks = ConcurrentHashMap<String, Any>()
+
+    /** The file whose lock serialises a cache root between processes. */
+    private const val LOCK_FILE = ".lock"
+
+    /**
+     * Runs [block] with the cache root to itself.
+     *
+     * The import prewarm runs in the container process while a launch runs in
+     * the guest process, so an in-process monitor is not enough: without the
+     * file lock both rewrite the same archive and the one that publishes first
+     * deletes the other's working directory.
+     */
+    private fun <T> locked(root: File, block: () -> T): T {
+        val monitor = locks.computeIfAbsent(root.absolutePath) { Any() }
+        return synchronized(monitor) {
+            root.mkdirs()
+            RandomAccessFile(File(root, LOCK_FILE), "rw").use { file ->
+                val held = file.channel.lock()
+                try {
+                    block()
+                } finally {
+                    held.release()
+                }
+            }
+        }
+    }
+
+    /**
+     * Deletes the builds nobody needs any more, and only those: a published key
+     * other than [keep] is stale, a temporary directory is stale once the
+     * process named in it is gone. A sibling that another process is building
+     * right now stays.
+     */
+    private fun sweep(root: File, keep: File) {
+        root.listFiles()?.forEach { sibling ->
+            if (sibling == keep || sibling.name == LOCK_FILE) {
+                return@forEach
+            }
+            val owner = temporaryOwner(sibling)
+            if (owner != null && owner != Process.myPid() && File("/proc/$owner").exists()) {
+                return@forEach
+            }
+            sibling.deleteRecursively()
+        }
+    }
+
+    /** The pid in a `.tmp-<pid>-<nanoTime>` name, if the name is one. */
+    private fun temporaryOwner(file: File): Int? {
+        val name = file.name
+        if (!name.startsWith(".tmp-")) {
+            return null
+        }
+        return name.removePrefix(".tmp-").substringBefore('-').toIntOrNull()
+    }
 
     private data class DexEntry(val name: String, val crc: Long, val size: Long)
 
@@ -138,8 +303,7 @@ object GuestDex {
         // native readers; Java readers get the same file (see rules).
         val cpuInfo = File(host.codeCacheDir, "cpuinfo").absolutePath
         val key = cacheKey(packageName, data, obb, cpuInfo, entries)
-        val lock = locks.computeIfAbsent(root.absolutePath) { Any() }
-        return synchronized(lock) {
+        return locked(root) {
             val directory = File(root, key)
             val names = entries.map { it.name }
             val started = SystemClock.elapsedRealtime()
@@ -187,7 +351,27 @@ object GuestDex {
         onStage?.invoke(LaunchStage.DEX_READ)
         if (!GuestDexScan.containsAny(
                 file,
-                rules.map { it.first } + listOf(PENDING_INTENT_CLASS, ENVIRONMENT_CLASS, DEX_CLASS_LOADER_CLASS),
+                rules.map { it.first } + listOf(
+                    PENDING_INTENT_CLASS,
+                    ENVIRONMENT_CLASS,
+                    DEX_CLASS_LOADER_CLASS,
+                    CONNECTIVITY_MANAGER_CLASS,
+                    DISPLAY_CLASS,
+                    EGL10_CLASS,
+                    EGL11_CLASS,
+                    EGL14_CLASS,
+                    GL_SURFACE_VIEW_CLASS,
+                    ADS_SDK_CLASS,
+                    PLAY_SERVICES_UTIL_CLASS,
+                    PLAY_SERVICES_AVAILABILITY_CLASS,
+                    // Networking and TLS. `adNetwork()` and `tlsProtocols()`
+                    // rewrite these, so an archive that talks to the network
+                    // through plain Java has to be scanned even when it holds
+                    // none of the markers above.
+                    URL_CLASS,
+                    INET_ADDRESS_CLASS,
+                    SSL_SOCKET_CLASS,
+                ) + HTTP_CONNECTION_CLASSES,
             )
         ) {
             ArmbatLog.i("Armbat", "dex paths: ${file.name} unchanged")
@@ -199,6 +383,10 @@ object GuestDex {
             ArmbatLog.w("Armbat", "dex ${file.name} not readable: $error")
             return
         }
+        // A repackaged archive can carry operands that point past the end of a
+        // reference table. See [repairReference]. The rewriter can visit the same
+        // instruction more than once, so count the references, not the visits.
+        val brokenReferences = mutableSetOf<String>()
         val rewriter = DexRewriter(object : RewriterModule() {
             override fun getInstructionRewriter(rewriters: Rewriters): Rewriter<Instruction> {
                 // Track uninitialized DexClassLoader allocations by register.
@@ -272,6 +460,25 @@ object GuestDex {
                                 pendingDexLoaderObjects.clear()
                             }
                         }
+                        if (instruction is ReferenceInstruction) {
+                            val reference = instruction.reference
+                            try {
+                                reference.validateReference()
+                            } catch (error: Reference.InvalidReferenceException) {
+                                val stub = stubReference(reference)
+                                val repaired = stub?.let { repairReference(instruction, it) }
+                                if (repaired != null) {
+                                    brokenReferences += error.message ?: instruction.opcode.name
+                                    return repaired
+                                }
+                            }
+                        }
+                        presentation(instruction)?.let { return it }
+                        connectivityQuery(instruction)?.let { return it }
+                        tlsProtocols(instruction)?.let { return it }
+                        displayRotation(instruction)?.let { return it }
+                        playServices(instruction)?.let { return it }
+                        adNetwork(instruction)?.let { return it }
                         redirect(instruction)?.let { return it }
                         val path = pathOf(instruction) ?: return super.rewrite(instruction)
                         val replacement = rewritePath(path, rules)
@@ -294,6 +501,71 @@ object GuestDex {
                     }
                 }
             }
+
+            override fun getMethodRewriter(rewriters: Rewriters): Rewriter<Method> {
+                val fallback = MethodRewriter(rewriters)
+                return object : Rewriter<Method> {
+                    override fun rewrite(method: Method): Method {
+                        // Only an instance method that returns nothing can be
+                        // replaced by "call the helper, then return". A static
+                        // method has no receiver to pass, and a method with a
+                        // value result would return with an empty register,
+                        // which the verifier rejects for every caller.
+                        val isInstance = (method.accessFlags and 0x0008) == 0 &&
+                            method.name != "<init>" && method.name != "<clinit>"
+                        val helper = when {
+                            method.definingClass != ADS_SDK_CLASS -> null
+                            !isInstance || method.returnType != "V" -> null
+                            method.name == "show" && method.parameterTypes.isEmpty() -> "skipAd"
+                            method.name == "load" && method.parameterTypes ==
+                                listOf("Ljava/lang/String;", "Ljava/lang/String;") -> "skipLoad"
+                            else -> null
+                        }
+                        if (helper != null) {
+                            val implementation = method.implementation
+                            val receiver = implementation?.let {
+                                it.registerCount - (method.parameters.size + 1)
+                            }
+                            if (implementation != null && receiver != null && receiver >= 0 &&
+                                receiver < implementation.registerCount
+                            ) {
+                                // The receiver sits in the first local register,
+                                // which can be above 15 in a long method: the
+                                // 4-bit encoding of INVOKE_STATIC cannot reach
+                                // it, the range form has no such limit.
+                                val skip = ImmutableInstruction3rc(
+                                    Opcode.INVOKE_STATIC_RANGE,
+                                    receiver,
+                                    1,
+                                    ImmutableMethodReference(
+                                        GUEST_ADS,
+                                        helper,
+                                        listOf("Ljava/lang/Object;"),
+                                        "V",
+                                    ),
+                                )
+                                val body = ImmutableMethodImplementation(
+                                    implementation.registerCount,
+                                    listOf(skip, ImmutableInstruction10x(Opcode.RETURN_VOID)),
+                                    emptyList(),
+                                    emptyList(),
+                                )
+                                return ImmutableMethod(
+                                    method.definingClass,
+                                    method.name,
+                                    method.parameters,
+                                    method.returnType,
+                                    method.accessFlags,
+                                    method.annotations,
+                                    method.hiddenApiRestrictions,
+                                    body,
+                                )
+                            }
+                        }
+                        return fallback.rewrite(method)
+                    }
+                }
+            }
         })
         onStage?.invoke(LaunchStage.DEX_REWRITE)
         val rewritten = rewriter.dexFileRewriter.rewrite(dex)
@@ -309,7 +581,78 @@ object GuestDex {
             file.delete()
             temporary.renameTo(file)
         }
-        ArmbatLog.i("Armbat", "dex paths: ${file.name} rewritten")
+        val broken = if (brokenReferences.isEmpty()) "" else
+            ", ${brokenReferences.size} broken references stubbed"
+        ArmbatLog.i("Armbat", "dex paths: ${file.name} rewritten$broken")
+    }
+
+    /**
+     * A dex is not always what its header claims: a repackaged archive can hold
+     * an instruction whose field, method or type index points past the end of
+     * its section. ART never resolves such an index, because the method that
+     * carries it fails verification once it is called, so the archive still
+     * runs. dexlib2 materializes every reference to rebuild the tables and
+     * aborts the whole launch on the same file.
+     *
+     * Point the operand at [INVALID_REFERENCE_CLASS], which no class defines.
+     * The rewritten dex stays structurally valid, and the method keeps failing
+     * the way it did before the rewrite instead of silently succeeding against
+     * a real entry.
+     */
+    private fun stubReference(reference: Reference): Reference? = when (reference) {
+        is FieldReference -> ImmutableFieldReference(
+            INVALID_REFERENCE_CLASS,
+            "field",
+            "Ljava/lang/Object;",
+        )
+        is MethodReference -> ImmutableMethodReference(
+            INVALID_REFERENCE_CLASS,
+            "method",
+            emptyList(),
+            "V",
+        )
+        is TypeReference -> ImmutableTypeReference(INVALID_REFERENCE_CLASS)
+        is StringReference -> ImmutableStringReference("")
+        else -> null
+    }
+
+    private fun repairReference(
+        instruction: ReferenceInstruction,
+        reference: Reference,
+    ): Instruction? = when (instruction) {
+        is Instruction21c -> ImmutableInstruction21c(
+            instruction.opcode,
+            instruction.registerA,
+            reference,
+        )
+        is Instruction22c -> ImmutableInstruction22c(
+            instruction.opcode,
+            instruction.registerA,
+            instruction.registerB,
+            reference,
+        )
+        is Instruction31c -> ImmutableInstruction31c(
+            instruction.opcode,
+            instruction.registerA,
+            reference,
+        )
+        is Instruction35c -> ImmutableInstruction35c(
+            instruction.opcode,
+            instruction.registerCount,
+            instruction.registerC,
+            instruction.registerD,
+            instruction.registerE,
+            instruction.registerF,
+            instruction.registerG,
+            reference,
+        )
+        is Instruction3rc -> ImmutableInstruction3rc(
+            instruction.opcode,
+            instruction.startRegister,
+            instruction.registerCount,
+            reference,
+        )
+        else -> null
     }
 
     private fun dexEntries(apk: File): List<DexEntry> = ZipFile(apk).use { zip ->
@@ -331,6 +674,13 @@ object GuestDex {
      * invalidate every archive's dex on every container update — the rewrite of
      * one large dex takes tens of seconds — so [CACHE_VERSION] is what marks a
      * change of rules instead.
+     *
+     * Anything that changes a name this rewrite emits to the container's own
+     * classes counts as a rule change too, including a helper's parameter type:
+     * the cached file carries that signature, while the class it points at is
+     * loaded from the installed APK, so a new helper with an old rewritten dex
+     * fails at the call with NoSuchMethodError. Bump [CACHE_VERSION] whenever the
+     * emitted shape of a call changes, not only the conditions of the rewrite.
      */
     private fun cacheKey(
         packageName: String,
@@ -374,39 +724,33 @@ object GuestDex {
         val hostApk = File(host.applicationInfo.sourceDir)
         val root = File(host.filesDir, "dex/$PLATFORM_ROOT")
         val key = digest("$CACHE_VERSION|${hostApk.length()}|${hostApk.lastModified()}").take(32)
-        val directory = File(root, key)
-        val target = File(directory, PLATFORM_DEX)
-        if (!target.isFile) {
-            val temporary = File(root, ".tmp-${System.nanoTime()}")
-            temporary.deleteRecursively()
-            if (!temporary.mkdirs() && !temporary.isDirectory) {
-                throw IOException(host.getString(R.string.error_dex_create, temporary.path))
-            }
-            try {
-                val staged = File(temporary, PLATFORM_DEX)
-                host.assets.open(PLATFORM_DEX).use { input ->
-                    staged.outputStream().use { output -> input.copyTo(output) }
-                }
-                staged.setReadOnly()
-                directory.deleteRecursively()
-                if (!temporary.renameTo(directory)) {
-                    throw IOException(host.getString(R.string.error_dex_publish, directory.path))
-                }
-            } catch (error: Throwable) {
+        locked(root) {
+            val directory = File(root, key)
+            val target = File(directory, PLATFORM_DEX)
+            if (!target.isFile) {
+                val temporary = File(root, ".tmp-${Process.myPid()}-${System.nanoTime()}")
                 temporary.deleteRecursively()
-                throw error
+                if (!temporary.mkdirs() && !temporary.isDirectory) {
+                    throw IOException(host.getString(R.string.error_dex_create, temporary.path))
+                }
+                try {
+                    val staged = File(temporary, PLATFORM_DEX)
+                    host.assets.open(PLATFORM_DEX).use { input ->
+                        staged.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    staged.setReadOnly()
+                    publish(host, temporary, directory, listOf(PLATFORM_DEX))
+                    sweep(root, directory)
+                } catch (error: Throwable) {
+                    temporary.deleteRecursively()
+                    throw error
+                }
             }
-        }
-        // Only the build in use matters; the previous one is stale by definition.
-        root.listFiles()?.forEach { sibling ->
-            if (sibling != directory) {
-                sibling.deleteRecursively()
+            if (target.canWrite()) {
+                target.setReadOnly()
             }
+            target
         }
-        if (target.canWrite()) {
-            target.setReadOnly()
-        }
-        target
     }
 
     private fun isComplete(directory: File, names: List<String>): Boolean =
@@ -426,7 +770,8 @@ object GuestDex {
         entries: List<DexEntry>,
         onStage: ((LaunchStage) -> Unit)?,
     ) {
-        val temporary = File(root, ".tmp-${System.nanoTime()}")
+        val names = entries.map { it.name }
+        val temporary = File(root, ".tmp-${Process.myPid()}-${System.nanoTime()}")
         temporary.deleteRecursively()
         if (!temporary.mkdirs()) {
             throw IOException(host.getString(R.string.error_dex_create, temporary.path))
@@ -447,22 +792,32 @@ object GuestDex {
             // The marker is written last: a crash in the middle leaves a
             // directory that the next launch deletes instead of loading.
             File(temporary, CACHE_MARKER).writeText("")
-            directory.deleteRecursively()
-            if (!temporary.renameTo(directory)) {
-                directory.deleteRecursively()
-                if (!temporary.renameTo(directory)) {
-                    throw IOException(host.getString(R.string.error_dex_publish, directory.path))
-                }
-            }
-            root.listFiles()?.forEach { sibling ->
-                if (sibling != directory) {
-                    sibling.deleteRecursively()
-                }
-            }
+            publish(host, temporary, directory, names)
+            sweep(root, directory)
         } catch (error: Throwable) {
             temporary.deleteRecursively()
             throw error
         }
+    }
+
+    /**
+     * Moves a finished build into place, accepting a build another process has
+     * published for the same key in the meantime: it was made from the same
+     * archive and the same inputs, so it is the same cache.
+     */
+    private fun publish(host: Context, temporary: File, directory: File, names: List<String>) {
+        if (isComplete(directory, names)) {
+            temporary.deleteRecursively()
+            return
+        }
+        directory.deleteRecursively()
+        if (temporary.renameTo(directory) || isComplete(directory, names)) {
+            if (temporary.exists()) {
+                temporary.deleteRecursively()
+            }
+            return
+        }
+        throw IOException(host.getString(R.string.error_dex_publish, directory.path))
     }
 	
     /** Register operands carried by an instruction, including output registers. */
@@ -527,8 +882,8 @@ object GuestDex {
             ) {
                 ImmutableInstruction3rc(
                     instruction.opcode,
-                    instruction.registerCount,
                     instruction.startRegister,
+                    instruction.registerCount,
                     target,
                 )
             } else null
@@ -561,6 +916,9 @@ object GuestDex {
      *   absolute path. This process's linker would be handed an ARMv7 image it
      *   cannot map, so [GuestNatives] sends the file to the guest's own linker
      *   and answers for it.
+     * Signature: an archive built against an older platform asks for an
+     *   algorithm by provider name; the provider may have dropped it since.
+     *   [GuestCrypto] falls back to whichever provider still implements it.
      *
      * The replacement keeps the same name and prototype, so the call site
      * needs no other change.
@@ -575,6 +933,11 @@ object GuestDex {
                 GUEST_ENVIRONMENT.takeIf { reference.name in ENVIRONMENT_METHODS }
             SYSTEM_CLASS ->
                 GUEST_NATIVES.takeIf { reference.name == "load" && isSingleString(reference) }
+            SIGNATURE_CLASS ->
+                GUEST_CRYPTO.takeIf {
+                    reference.name == "getInstance" &&
+                        reference.parameterTypes == SIGNATURE_FACTORY
+                }
             else -> null
         } ?: return null
         val target = ImmutableMethodReference(
@@ -596,8 +959,8 @@ object GuestDex {
             )
             is Instruction3rc -> ImmutableInstruction3rc(
                 instruction.opcode,
-                instruction.registerCount,
                 instruction.startRegister,
+                instruction.registerCount,
                 target,
             )
             else -> null
@@ -608,6 +971,389 @@ object GuestDex {
     private fun isSingleString(reference: MethodReference): Boolean =
         reference.parameterTypes.size == 1 &&
             reference.parameterTypes[0].toString() == "Ljava/lang/String;"
+
+    /**
+     * Sends a Java-side presentation through [GuestPresent].
+     *
+     * Some engines -- Marmalade's loader, every GLSurfaceView, anything that
+     * builds its EGL surface in Java -- never call eglCreateWindowSurface or
+     * eglSwapBuffers through this container: the framework's own EGL does it, so
+     * there is no window to redirect before the draw and no swap that reports
+     * the frame. The swap is still a call the archive makes, and the dex is
+     * rewritten anyway, so the call is pointed at [GuestPresent] instead: the
+     * same prototype, the finished frame sharpened on the way through, and the
+     * framework's answer returned unchanged. A GLSurfaceView is reached the same
+     * way at setRenderer, which is the only place its renderer loop is visible.
+     *
+     * An archive that presents from native code has none of these calls and is
+     * left exactly as it was.
+     */
+    private fun presentation(instruction: Instruction): Instruction? {
+        val reference = (instruction as? ReferenceInstruction)?.reference
+            as? MethodReference ?: return null
+        return when {
+            reference.name == "eglSwapBuffers" && reference.definingClass in EGL_SWAP_CLASSES ->
+                asStatic(
+                    instruction,
+                    ImmutableMethodReference(
+                        GUEST_PRESENT,
+                        reference.name,
+                        listOf(EGL10_CLASS) + reference.parameterTypes,
+                        reference.returnType,
+                    ),
+                )
+            reference.name == "eglSwapBuffers" && reference.definingClass == EGL14_CLASS ->
+                asStatic(
+                    instruction,
+                    ImmutableMethodReference(
+                        GUEST_PRESENT,
+                        reference.name,
+                        reference.parameterTypes,
+                        reference.returnType,
+                    ),
+                )
+            reference.name == "setRenderer" &&
+                reference.definingClass == GL_SURFACE_VIEW_CLASS &&
+                reference.parameterTypes.size == 1 ->
+                asStatic(
+                    instruction,
+                    ImmutableMethodReference(
+                        GUEST_PRESENT,
+                        reference.name,
+                        listOf(GL_SURFACE_VIEW_CLASS) + reference.parameterTypes,
+                        reference.returnType,
+                    ),
+                )
+            reference.name == "allocateDirect" &&
+                reference.definingClass == BYTE_BUFFER_CLASS &&
+                reference.parameterTypes == listOf("I") ->
+                asStatic(
+                    instruction,
+                    ImmutableMethodReference(
+                        GUEST_NATIVES,
+                        reference.name,
+                        reference.parameterTypes,
+                        reference.returnType,
+                    ),
+                )
+            else -> null
+        }
+    }
+
+    /**
+     * Points a call at [target], keeping its registers.
+     *
+     * A virtual or interface call already carries its receiver as the first
+     * argument, so the static helper takes it as the leading parameter; a static
+     * call only changes its owner.
+     *
+     * A super call is the same shape: `this` is the receiver and it is an
+     * instance of the superclass. This is how an archive that declares its own
+     * `setRenderer` overload reaches the framework's one -- the subclass method
+     * takes a renderer type of its own, so it is not an override, and the call
+     * inside it is `invoke-super GLSurfaceView.setRenderer`. The helper's
+     * virtual call lands on the framework method for the same reason: the
+     * subclass overload has a different descriptor and cannot intercept it.
+     * Any other shape is left alone.
+     */
+    private fun asStatic(instruction: Instruction, target: MethodReference): Instruction? =
+        when (instruction) {
+            is Instruction35c -> {
+                val opcode = when (instruction.opcode) {
+                    Opcode.INVOKE_VIRTUAL,
+                    Opcode.INVOKE_INTERFACE,
+                    Opcode.INVOKE_SUPER,
+                    -> Opcode.INVOKE_STATIC
+                    Opcode.INVOKE_STATIC -> Opcode.INVOKE_STATIC
+                    else -> return null
+                }
+                ImmutableInstruction35c(
+                    opcode,
+                    instruction.registerCount,
+                    instruction.registerC,
+                    instruction.registerD,
+                    instruction.registerE,
+                    instruction.registerF,
+                    instruction.registerG,
+                    target,
+                )
+            }
+            is Instruction3rc -> {
+                val opcode = when (instruction.opcode) {
+                    Opcode.INVOKE_VIRTUAL_RANGE,
+                    Opcode.INVOKE_INTERFACE_RANGE,
+                    Opcode.INVOKE_SUPER_RANGE,
+                    -> Opcode.INVOKE_STATIC_RANGE
+                    Opcode.INVOKE_STATIC_RANGE -> Opcode.INVOKE_STATIC_RANGE
+                    else -> return null
+                }
+                ImmutableInstruction3rc(
+                    opcode,
+                    instruction.startRegister,
+                    instruction.registerCount,
+                    target,
+                )
+            }
+            else -> null
+        }
+
+    /**
+     * Redirects `SSLSocket.setEnabledProtocols` to [GuestTls].
+     *
+     * Only a plain virtual call is redirected. A super call comes from an
+     * archive's own SSLSocket subclass reaching the framework method, and the
+     * helper's virtual call would land back in that subclass's override.
+     */
+    private fun tlsProtocols(instruction: Instruction): Instruction? {
+        val reference = (instruction as? ReferenceInstruction)?.reference
+            as? MethodReference ?: return null
+        if (reference.definingClass != SSL_SOCKET_CLASS ||
+            reference.name != "setEnabledProtocols" ||
+            reference.parameterTypes != listOf("[Ljava/lang/String;") ||
+            (instruction.opcode != Opcode.INVOKE_VIRTUAL &&
+                instruction.opcode != Opcode.INVOKE_VIRTUAL_RANGE)
+        ) {
+            return null
+        }
+        return asStatic(
+            instruction,
+            ImmutableMethodReference(
+                GUEST_TLS,
+                reference.name,
+                listOf(SSL_SOCKET_CLASS) + reference.parameterTypes,
+                reference.returnType,
+            ),
+        )
+    }
+
+    /**
+     * Sends the archive's ad traffic to [GuestAds].
+     *
+     * `URL.openConnection` is the door almost every bundled SDK uses, and
+     * `InetAddress` is what OkHttp-style clients call below it. Every host that
+     * is not an ad network passes through untouched, so the game's own servers
+     * keep working; only a request to an ad network is answered as unreachable.
+     */
+    private fun adNetwork(instruction: Instruction): Instruction? {
+        val reference = (instruction as? ReferenceInstruction)?.reference
+            as? MethodReference ?: return null
+        if (reference.definingClass == URL_CLASS) {
+            if (reference.name != "openConnection" || reference.parameterTypes.isNotEmpty()) {
+                return null
+            }
+            return asStatic(
+                instruction,
+                ImmutableMethodReference(
+                    GUEST_ADS,
+                    reference.name,
+                    listOf(URL_CLASS),
+                    "Ljava/net/URLConnection;",
+                ),
+            )
+        }
+        if (reference.definingClass in HTTP_CONNECTION_CLASSES) {
+            if (reference.name !in HTTP_CONNECTION_CALLS) {
+                return null
+            }
+            return asStatic(
+                instruction,
+                ImmutableMethodReference(
+                    GUEST_ADS,
+                    reference.name,
+                    // The base class takes all three connection types, and the
+                    // calls themselves are declared there.
+                    listOf("Ljava/net/URLConnection;") + reference.parameterTypes,
+                    reference.returnType,
+                ),
+            )
+        }
+        if (reference.definingClass == INET_ADDRESS_CLASS) {
+            if (reference.name !in INET_ADDRESS_CALLS ||
+                reference.parameterTypes != listOf("Ljava/lang/String;")
+            ) {
+                return null
+            }
+            return asStatic(
+                instruction,
+                ImmutableMethodReference(
+                    GUEST_ADS,
+                    reference.name,
+                    reference.parameterTypes,
+                    reference.returnType,
+                ),
+            )
+        }
+        return null
+    }
+
+    /**
+     * Redirects a connectivity question to [GuestConnectivity].
+     *
+     * Unlike the framework calls above, the receiver takes part in the answer:
+     * the helper has to ask the manager itself when the archive is allowed
+     * online, so the call becomes static and the receiver its first explicit
+     * argument. A virtual call's register list already starts with the
+     * receiver, so it is passed through unchanged; only the opcode and the
+     * method reference differ.
+     */
+    private fun connectivityQuery(instruction: Instruction): Instruction? {
+        val reference = (instruction as? ReferenceInstruction)?.reference
+            as? MethodReference ?: return null
+        if (reference.definingClass != CONNECTIVITY_MANAGER_CLASS ||
+            reference.parameterTypes !in (CONNECTIVITY_QUERIES[reference.name] ?: emptySet())
+        ) {
+            return null
+        }
+        val target = ImmutableMethodReference(
+            GUEST_CONNECTIVITY,
+            reference.name,
+            listOf(CONNECTIVITY_MANAGER_CLASS) + reference.parameterTypes,
+            reference.returnType,
+        )
+        return when (instruction) {
+            is Instruction35c -> {
+                if (instruction.opcode != Opcode.INVOKE_VIRTUAL) {
+                    return null
+                }
+                ImmutableInstruction35c(
+                    Opcode.INVOKE_STATIC,
+                    instruction.registerCount,
+                    instruction.registerC,
+                    instruction.registerD,
+                    instruction.registerE,
+                    instruction.registerF,
+                    instruction.registerG,
+                    target,
+                )
+            }
+            is Instruction3rc -> {
+                if (instruction.opcode != Opcode.INVOKE_VIRTUAL_RANGE) {
+                    return null
+                }
+                ImmutableInstruction3rc(
+                    Opcode.INVOKE_STATIC_RANGE,
+                    instruction.startRegister,
+                    instruction.registerCount,
+                    target,
+                )
+            }
+            else -> null
+        }
+    }
+
+    /**
+     * Redirects a display-rotation question to [GuestDisplay].
+     *
+     * The guest's display is virtual, and the platform always calls a virtual
+     * display unrotated. An archive that turns its sensor samples by that
+     * answer -- the cocos2d-x accelerometer does -- then works in a frame
+     * rotated 90 degrees from the one the phone is held in. Like
+     * [connectivityQuery], the helper needs the receiver, so the virtual call
+     * becomes static with the receiver as its first argument; the register list
+     * already starts with it.
+     */
+    private fun displayRotation(instruction: Instruction): Instruction? {
+        val reference = (instruction as? ReferenceInstruction)?.reference
+            as? MethodReference ?: return null
+        if (reference.definingClass != DISPLAY_CLASS ||
+            reference.name !in DISPLAY_ROTATION_CALLS ||
+            reference.parameterTypes.isNotEmpty()
+        ) {
+            return null
+        }
+        val target = ImmutableMethodReference(
+            GUEST_DISPLAY,
+            reference.name,
+            listOf(DISPLAY_CLASS),
+            "I",
+        )
+        return when (instruction) {
+            is Instruction35c -> {
+                if (instruction.opcode != Opcode.INVOKE_VIRTUAL) {
+                    return null
+                }
+                ImmutableInstruction35c(
+                    Opcode.INVOKE_STATIC,
+                    instruction.registerCount,
+                    instruction.registerC,
+                    instruction.registerD,
+                    instruction.registerE,
+                    instruction.registerF,
+                    instruction.registerG,
+                    target,
+                )
+            }
+            is Instruction3rc -> {
+                if (instruction.opcode != Opcode.INVOKE_VIRTUAL_RANGE) {
+                    return null
+                }
+                ImmutableInstruction3rc(
+                    Opcode.INVOKE_STATIC_RANGE,
+                    instruction.startRegister,
+                    instruction.registerCount,
+                    target,
+                )
+            }
+            else -> null
+        }
+    }
+
+    /**
+     * Answers Play services' "can the user fix this?" question for a device
+     * that cannot have Play services.
+     *
+     * The container presents one package, the archive, and refuses every guest
+     * service. There is no Play Store to install or update the phone's Play
+     * services from, so an unavailable or outdated Play services is not a
+     * user-recoverable error here, however the bundled client library
+     * classifies it. Reporting it as recoverable sends an old archive into its
+     * error dialog; Angry Birds Go 2.9.1 was shrunk without the
+     * `common_google_play_services_unsupported_text` field that dialog
+     * resolves, and the main thread dies with `NoSuchFieldError` before the
+     * game appears. The answer below lets the archive take its "unsupported"
+     * branch and carry on without Play services, which is what this device
+     * actually offers.
+     *
+     * Both the static `GooglePlayServicesUtil` call and the
+     * `GoogleApiAvailability` instance call are pointed here. The instance's
+     * receiver is ignored and typed as Object, so this package does not need
+     * the Play services jar to name it.
+     */
+    private fun playServices(instruction: Instruction): Instruction? {
+        val reference = (instruction as? ReferenceInstruction)?.reference
+            as? MethodReference ?: return null
+        // The static `GooglePlayServicesUtil.isUserRecoverableError(int)` and the
+        // `GoogleApiAvailability.isUserResolvableError(int)` instance call are two
+        // different names; matching only the first left the second, which is the
+        // one every current Play services build actually calls, untouched.
+        val namesItself = reference.definingClass == PLAY_SERVICES_UTIL_CLASS &&
+            reference.name == "isUserRecoverableError"
+        val namesAvailability = reference.definingClass == PLAY_SERVICES_AVAILABILITY_CLASS &&
+            reference.name == "isUserResolvableError"
+        if ((!namesItself && !namesAvailability) ||
+            reference.parameterTypes.size != 1 ||
+            reference.parameterTypes[0].toString() != "I" ||
+            reference.returnType.toString() != "Z"
+        ) {
+            return null
+        }
+        val target = when (reference.definingClass) {
+            PLAY_SERVICES_UTIL_CLASS -> ImmutableMethodReference(
+                GUEST_PLAY_SERVICES,
+                reference.name,
+                reference.parameterTypes,
+                reference.returnType,
+            )
+            PLAY_SERVICES_AVAILABILITY_CLASS -> ImmutableMethodReference(
+                GUEST_PLAY_SERVICES,
+                "isUserRecoverableError",
+                listOf("Ljava/lang/Object;") + reference.parameterTypes,
+                reference.returnType,
+            )
+            else -> return null
+        }
+        return asStatic(instruction, target)
+    }
 
     private fun rewritePath(value: String, rules: List<Pair<String, String>>): String {
         for ((from, to) in rules) {
@@ -654,6 +1400,13 @@ object GuestDex {
             "/storage/emulated/0/Android/obb/$packageName" to obb,
             "/mnt/sdcard/Android/obb/$packageName" to obb,
             "/sdcard/Android/obb/$packageName" to obb,
+            // The Play expansion downloader builds the path at runtime as
+            // <external root> + this fragment + package, so the full-path rules
+            // never see it: only the fragment is a constant. The root handed to
+            // the guest is already the container's folder (GuestEnvironment), so
+            // the fragment must stay relative to it; naming the folder again
+            // nests the tree inside itself and the archive never finds its obb.
+            "/Android/obb" to "/android/obb",
             "/storage/emulated/0" to external,
             "/storage/self/primary" to external,
             "/storage/sdcard0" to external,

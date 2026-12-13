@@ -22,10 +22,14 @@
 #include "shim_libegl.h"
 #include "shim_libglesv1.h"
 #include "shim_libglesv2.h"
+#include "shim_libglesv3.h"
 #include "shim_libjnigraphics.h"
 #include "shim_liblog.h"
 #include "shim_libopensles.h"
+#include "shim_libtsec_wrapper.h"
 #include "sysroot_libc.h"
+#include "sysroot_libcxx.h"
+#include "sysroot_libcutils.h"
 #include "sysroot_libdl.h"
 #include "sysroot_libm.h"
 #include "sysroot_linker.h"
@@ -55,9 +59,20 @@ const Image kImages[] = {
     {"libstdc++.so", "/system/lib/libstdc++.so", sysroot_libstdcpp::kLibstdcppImage,
      sysroot_libstdcpp::kLibstdcppSize},
     {"libz.so", "/system/lib/libz.so", sysroot_libz::kLibzImage, sysroot_libz::kLibzSize},
+    // Real AOSP libraries, not shims: a launcher that lists libcutils.so in
+    // DT_NEEDED without importing anything from it still has to find the file,
+    // or the linker aborts the whole library (Capcom's libbio4af.so does this).
+    // libcutils links against libc++, so the C++ runtime ships with it.
+    {"libc++.so", "/system/lib/libc++.so", sysroot_libcxx::kLibcxxImage,
+     sysroot_libcxx::kLibcxxSize},
+    {"libcutils.so", "/system/lib/libcutils.so", sysroot_libcutils::kLibcutilsImage,
+     sysroot_libcutils::kLibcutilsSize},
     {"libEGL.so", "/system/lib/libEGL.so", shims::kEglImage, shims::kEglSize},
     {"libGLESv1_CM.so", "/system/lib/libGLESv1_CM.so", shims::kGlesv1Image, shims::kGlesv1Size},
     {"libGLESv2.so", "/system/lib/libGLESv2.so", shims::kGlesv2Image, shims::kGlesv2Size},
+    // A device carries libGLESv3.so as its own name; an engine may list it in
+    // DT_NEEDED without ever naming v2, and the linker does not follow an alias.
+    {"libGLESv3.so", "/system/lib/libGLESv3.so", shims::kGlesv3Image, shims::kGlesv3Size},
     {"libandroid.so", "/system/lib/libandroid.so", shims::kAndroidImage, shims::kAndroidSize},
     {"libjnigraphics.so", "/system/lib/libjnigraphics.so", shims::kJnigraphicsImage,
      shims::kJnigraphicsSize},
@@ -69,6 +84,11 @@ const Image kImages[] = {
     // its JNIEnv, method ids and threads already belong to.
     {"libart.so", "/system/lib/libart.so", shims::kArtImage, shims::kArtSize},
     {"libdvm.so", "/system/lib/libdvm.so", shims::kDvmImage, shims::kDvmSize},
+    // Tegra's TSec streaming wrapper is a vendor image. Shield builds list it
+    // in DT_NEEDED unconditionally, so without the name the launcher library
+    // never loads and every Java_* export it carries stays unregistered.
+    {"libtsec_wrapper.so", "/system/lib/libtsec_wrapper.so", shims::kTsecImage,
+     shims::kTsecSize},
     // Not part of the platform image: the container's answer to a name lookup,
     // mapped before the application so its getaddrinfo() is the one that wins.
     {"libarmbat_net.so", "/system/lib/libarmbat_net.so", guest_net::kNetImage,

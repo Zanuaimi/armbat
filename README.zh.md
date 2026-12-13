@@ -8,7 +8,7 @@
 
 # Armbat
 
-Armbat 让 32 位 ARMv7 的 Android 游戏运行在已经不支持它们的手机上。导入 APK，点一下，
+Armbat 让 32 位 ARM 的 Android 游戏运行在已经不支持它们的手机上。导入 APK，点一下，
 开玩。不需要 root，不需要重新打包，也不需要装第二个 Android。
 
 最近几年出厂的很多手机彻底取消了 32 位 ABI：`armeabi-v7a` 的 APK 根本装不上，Play 会
@@ -27,7 +27,7 @@ Armbat 让 32 位 ARMv7 的 Android 游戏运行在已经不支持它们的手�
 
 ## 功能
 
-- 运行未修改的 `armeabi-v7a` 归档。64 位包不会被翻译。
+- 运行未修改的 32 位 ARM 归档：`armeabi-v7a` 和较旧的 `armeabi`（ARMv6）。64 位包不会被翻译。
 - 游戏保持自己的分辨率，屏幕旋转正常工作。
 - 触摸以平台投递的原样到达访客：指针 id、action index、压力和时间都保留，因此游戏里的
   多点触控和仍有 32 位支持的设备上表现一致。
@@ -60,7 +60,7 @@ Armbat 让 32 位 ARMv7 的 Android 游戏运行在已经不支持它们的手�
   容器存在的场景。
 - GPU 驱动需支持 EGL 和 GLES 2.0 或更高；渲染会转发给宿主驱动。
 - 需要授予应用“所有文件访问权限”：应用库、游戏数据及其扩展文件都位于共享存储中。
-- 目前只支持 32 位 ARMv7（`armeabi-v7a`）归档。
+- 支持 32 位 ARM 归档：`armeabi-v7a` 和较旧的 `armeabi`（ARMv6）。
 
 ## 安装
 
@@ -154,7 +154,8 @@ ARM64。没有模拟的 Android，也没有虚拟磁盘：游戏面对的是真�
 
 ## 已知限制
 
-- 只运行 `armeabi-v7a` 归档。`arm64-v8a` 的游戏本来就不需要 Armbat，也不会被翻译。
+- 运行 32 位 ARM 归档：`armeabi-v7a` 和 `armeabi`（ARMv6）。`arm64-v8a` 的游戏本来就不需要
+  Armbat，也不会被翻译。
 - 没有 Google 服务。需要 Play 账号、许可校验或在线登录的游戏走不远；能离线运行的归档才
   是能跑起来的那些。
 - 仍有部分启动器和引擎会失败。每一个都是从日志里查原因，而不是按包名做特殊处理。
@@ -166,12 +167,14 @@ build-tools 版本固定在 `app/build.gradle.kts`；Gradle 通过 SDK 找到它
 
 ## 构建
 
-需要子模块：Dynarmic（分支）、Boost 和访客 bionic sysroot。
+需要子模块：Dynarmic（分支）和 Boost。访客 bionic sysroot 在构建时从官方
+Android 7.0 系统镜像生成，只有首次构建需要下载。
 
 ```bash
 git clone https://github.com/dima-xd/armbat.git
 cd armbat
 git submodule update --init
+runtime/sysroot/tools/fetch-sysroot.sh   # Windows: pwsh runtime/sysroot/tools/fetch-sysroot.ps1
 
 ./gradlew :app:assembleRelease
 ```
@@ -212,7 +215,7 @@ runtime/
   src/jni/            JNI 桥和面向 Java 的入口
   src/runtime/        容器、线程、看门狗、崩溃处理
   src/selftest/       JIT 和加载器套件
-  sysroot/            bionic-sysroot 子模块：访客 linker、libc、libm、...
+  sysroot/            sysroot 生成脚本、校验和与许可证；二进制在构建时生成
 tests/guest/          ARMv7 测试程序、原生测试库、基线
 tools/                生成器、日志分析、APK 打包
 third_party/          dynarmic 和 boost 子模块
@@ -225,17 +228,25 @@ JIT 修复（运行边界处的 FPSR、整寄存器 `VLD1`/`VST1`、`VADDHN` 等
 
 ## 访客 sysroot 来源
 
-`runtime/sysroot` 不是由 Armbat 构建的。它是一个固定在 `dima-xd/bionic-sysroot` 某个
-提交上的子模块，其中保存着从官方 Android 7.0 `armeabi-v7a` 系统镜像
-`system-images;android-24;default;armeabi-v7a`（包 `armeabi-v7a-24_r07.zip`，SHA-1
-`3454546b4eed2d6c3dd06d47757d6da9f4176033`）逐字节复制出来的 `linker`、`libc`、
-`libm`、`libdl`、`libc++`、`libstdc++` 和 `libz`。复现脚本位于
-`runtime/sysroot/tools/fetch-sysroot.ps1`；它会校验该归档，并用 `debugfs` 提取文件。
-`runtime/sysroot/CHECKSUMS.txt` 固定了每个提取出的文件。所有内容都是 Apache-2.0 下的
-AOSP bionic；参见 `NOTICE`。
+`runtime/sysroot` 不保存二进制。`runtime/sysroot/tools/fetch-sysroot.sh` 通过
+Android SDK manager 安装官方 Android 7.0 `armeabi-v7a` 系统镜像
+`system-images;android-24;default;armeabi-v7a`，确认它是修订版 7（包
+`armeabi-v7a-24_r07.zip`，SHA-1 `3454546b4eed2d6c3dd06d47757d6da9f4176033`），再用
+`debugfs` 提取 `linker`、`libc`、`libm`、`libdl`、`libc++`、`libstdc++`、`libz` 和
+`libcutils`。`runtime/sysroot/CHECKSUMS.txt` 固定每个文件，Google 换了镜像就会失败。
+F-Droid 配方在 `prebuild` 中运行同一个脚本；本地构建运行一次即可。所有内容都是
+Apache-2.0 下的 AOSP bionic；参见 `NOTICE`。
 
 从 AOSP 源码为 `armeabi-v7a` API 24 构建这些库是计划中的下一步。在此之前，固定的官方
 镜像是唯一事实来源，本仓库中没有任何二进制来自别处。
+
+## 支持
+
+Armbat 是在业余时间开发的。如果它对你有用：
+
+- 月度订阅：[boosty.to/dev.armbat](https://boosty.to/dev.armbat)
+- 一次性捐赠：[dalink.to/dimaxddd](https://dalink.to/dimaxddd)
+- 其他支持方式：[abuchi.lol/support](https://abuchi.lol/support)
 
 ## 社区
 
@@ -251,5 +262,5 @@ AOSP bionic；参见 `NOTICE`。
 Armbat 按 Apache License 2.0 授权；见 `LICENSE`。
 
 捆绑组件保留各自条款：Dynarmic 为 0BSD，Boost 来自 `Vita3K/ext-boost`
-（BSL-1.0），`runtime/sysroot` 为 AOSP bionic（Apache-2.0），逐字节复制自 Android 7.0
-`armeabi-v7a` 系统镜像。所有子模块都固定在具体提交上；`NOTICE` 列出了它们。
+（BSL-1.0），生成的 `runtime/sysroot` 为 AOSP bionic（Apache-2.0），逐字节复制自
+Android 7.0 `armeabi-v7a` 系统镜像。其余子模块固定在具体提交上；`NOTICE` 列出了它们。

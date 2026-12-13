@@ -12,7 +12,13 @@ data class ApkInfo(
     val packageName: String,
     val version: String,
     val sizeBytes: Long,
-    val arm32: List<String>,
+    val modifiedMs: Long,
+    val minSdk: Int,
+    val targetSdk: Int,
+    // The two 32-bit directories are kept apart: the platform picks one of them
+    // at install time, and an archive built before ARMv7 carries only armeabi.
+    val armV7: List<String>,
+    val armV6: List<String>,
     val arm64: List<String>,
     val iconPath: String?,
 )
@@ -45,6 +51,15 @@ class Library(private val context: Context) {
      * shows one game twice.
      */
     fun read(): List<ApkInfo> = scan().distinctBy { it.packageName }
+
+    /**
+     * The metadata of one archive, without looking at the rest of the folder.
+     *
+     * The host that runs an archive in a process of its own holds the path, not
+     * the library: scanning every archive on disk just to name one window would
+     * cost seconds on a full folder.
+     */
+    fun describe(path: String): ApkInfo? = inspect(path)
 
     fun delete(app: ApkInfo) {
         File(app.path).delete()
@@ -160,7 +175,8 @@ class Library(private val context: Context) {
             ?.takeIf { it.isNotBlank() && it != archive.packageName }
             ?: fallback
 
-        val arm32 = mutableListOf<String>()
+        val armV7 = mutableListOf<String>()
+        val armV6 = mutableListOf<String>()
         val arm64 = mutableListOf<String>()
         runCatching {
             ZipFile(path).use { zip ->
@@ -168,7 +184,8 @@ class Library(private val context: Context) {
                     val name = entry.name
                     if (!name.startsWith("lib/") || !name.endsWith(".so")) continue
                     when (name.split('/').getOrNull(1)) {
-                        "armeabi-v7a", "armeabi" -> arm32 += name.substringAfterLast('/')
+                        "armeabi-v7a" -> armV7 += name.substringAfterLast('/')
+                        "armeabi" -> armV6 += name.substringAfterLast('/')
                         "arm64-v8a" -> arm64 += name.substringAfterLast('/')
                     }
                 }
@@ -185,7 +202,11 @@ class Library(private val context: Context) {
             packageName = archive.packageName,
             version = archive.versionName ?: "",
             sizeBytes = File(path).length(),
-            arm32 = arm32,
+            modifiedMs = File(path).lastModified(),
+            minSdk = app.minSdkVersion,
+            targetSdk = app.targetSdkVersion,
+            armV7 = armV7,
+            armV6 = armV6,
             arm64 = arm64,
             iconPath = icon?.absolutePath,
         )

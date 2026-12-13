@@ -40,6 +40,26 @@ public:
 
     bool Prepare(std::string* error);
 
+    // Whether the guest may reach anything outside the machine. An archive can
+    // be kept offline while the device stays connected, because the container
+    // answers the guest's own sockets; loopback and the platform's local
+    // sockets stay open, the DNS proxy and every public peer do not.
+    void SetNetworkEnabled(bool enabled) { network_enabled_ = enabled; }
+    bool network_enabled() const { return network_enabled_; }
+
+    // Reads one 32-bit word of guest memory by its guest address. Diagnostics
+    // use it to watch engine state that no syscall reports.
+    bool ReadGuestWord(std::uint32_t address, std::uint32_t* value);
+
+    // Connection trace for guest network descriptors (see net_trace_ below).
+    void NetTraceConnect(int fd, const std::string& peer, std::int64_t opened_ms);
+    void NetTraceBytes(int fd, bool sending, std::int64_t bytes);
+    void NetTraceFirstBytes(int fd, bool sending, const void* data, std::size_t size);
+    void NetTraceClose(int fd);
+    // One line per connection that is still open and either moved bytes or has
+    // outlived the watchdog tick: a socket the guest opened and forgot.
+    void NetTraceSummary();
+
     // Translates a guest path to the host file it names. The bionic runtime uses
     // it to serve /system from the container's own sysroot; without a mapper the
     // guest sees the host filesystem unchanged.
@@ -62,12 +82,20 @@ public:
         std::uint32_t tls = 0;
         std::uint32_t clear_tid = 0;
         bool thumb = false;
+        // State the kernel attached to this clone (see AttachCloneToken). It
+        // travels with the start because the child runs on a host thread of its
+        // own and cannot see the parent's thread_locals.
+        std::shared_ptr<void> token;
     };
 
     // Starts the host thread for a clone(). Returns the child's tid, or 0 when
     // the thread cannot be created.
     using ThreadSpawner = std::function<std::uint32_t(const CloneStart&)>;
     void SetThreadSpawner(ThreadSpawner spawner) { thread_spawner_ = std::move(spawner); }
+
+    // Hands the token of a clone to the child, on the child's own host thread.
+    // vfork needs it: the child has to know which parent is parked on it.
+    void AttachCloneToken(std::shared_ptr<void> token);
 
     // Called on a cloned thread's own host thread, before and after the guest
     // code runs. FinishThread performs CLONE_CHILD_CLEARTID: it clears the word
@@ -204,6 +232,25 @@ private:
     bool IsGuestFd(int fd) const;
     DescriptionLock DescriptionOf(int fd) const;
 
+    // /dev/ashmem. Android 15+ denies untrusted_app the ashmem_device class, so
+    // an app can no longer open the device the platform still exposes; memfd is
+    // the replacement. A 32-bit guest built for the ashmem era -- NVIDIA's
+    // launcher opens it for everything shared between its processes -- asks for
+    // the device and its control ioctls, and has no way to know they are gone.
+    // The container creates the region as a memfd and answers the ashmem
+    // requests itself, which is the same object the driver used to hand out:
+    // an anonymous, size-settable, mappable file.
+    struct AshmemRegion {
+        std::string name;
+        std::uint64_t size = 0;
+        std::uint32_t protection = 0;
+    };
+    int CreateAshmemRegion();
+    // Answers request when both the descriptor and the request are ashmem's.
+    // False leaves the call to the ordinary ioctl path.
+    bool AshmemIoctl(int fd, std::uint32_t request, std::uint32_t argument,
+                     std::int32_t* result);
+
     // Whether this description reads like a regular file, resolved once. Named
     // apart from IsRegularFile because that one asks the host, and asking the
     // host on every read is what cost an asset-heavy guest 40x its I/O.
@@ -246,6 +293,49 @@ private:
     std::atomic<std::uint64_t> io_generation_{0};
     mutable std::mutex fds_mutex_;
     std::unordered_map<int, DescriptionLock> guest_fds_;
+    // Regions served for /dev/ashmem, by the descriptor the guest was handed.
+    mutable std::mutex ashmem_mutex_;
+    std::unordered_map<int, AshmemRegion> ashmem_regions_;
+    // The archive's own network switch, set before the kernel is built.
+    bool network_enabled_ = true;
+    // A guest socket is the host's socket, so the syscall layer is the only
+    // place that sees a connection begin and end. A stalled download and an SDK
+    // that is simply waiting look identical without this: one line per
+    // connection at close, naming the peer, how long it lived and how many bytes
+    // crossed it. Slots are indexed by descriptor and touched with atomics, so
+    // the byte counters cost one fetch_add on a path that already traps.
+    struct NetTrace {
+        std::atomic<std::uint64_t> rx{0};
+        std::atomic<std::uint64_t> tx{0};
+        std::atomic<std::int64_t> opened_ms{0};
+        std::atomic<bool> active{false};
+        // First record in each direction is classified by its first byte: a TLS
+        // record header says whether the handshake ever began (0x16) or the peer
+        // refused it (0x15) before any byte was read, and the payload itself is
+        // never logged.
+        std::atomic<bool> first_tx{false};
+        std::atomic<bool> first_rx{false};
+        // Written once when the connection opens and read later by the watchdog.
+        // Slot reuse is the reason the mutex below exists: a descriptor closed and
+        // reopened in the same slot would otherwise be described by the peer of
+        // the connection that just went away.
+        char peer[48]{};
+        // The thread that opened the connection. A socket whose bytes stop
+        // moving is either pooled by a live thread or abandoned by a dead one,
+        // and the watchdog names threads by tid, so this is what links the two.
+        int owner_tid = 0;
+    };
+    static constexpr int kNetTraceSlots = 512;
+    NetTrace net_trace_[kNetTraceSlots];
+    // Guards the whole slot, not just its text: the close path and the watchdog
+    // copy every field of a slot under this lock, and a connect resets every
+    // field under it too, so a descriptor that is closed and reopened cannot be
+    // described half by the old connection and half by the new one.
+    mutable std::mutex net_trace_mutex_;
+    // When each slot was last summarised. Cleared when the slot is reused, so the
+    // first line about a new connection is never withheld by the previous one's
+    // throttle window.
+    std::atomic<std::int64_t> net_summary_ms_[kNetTraceSlots]{};
     // Descriptions for descriptors the guest did not open: they take part in the
     // position lock but must never look closable to the guest.
     mutable std::unordered_map<int, DescriptionLock> fallback_descriptions_;

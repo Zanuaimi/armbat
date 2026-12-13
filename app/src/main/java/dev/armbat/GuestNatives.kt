@@ -1,9 +1,15 @@
 package dev.armbat
 
 import android.app.Activity
+import android.content.Intent
+import android.content.res.AssetManager
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
+
+import java.lang.ref.PhantomReference
+import java.lang.ref.ReferenceQueue
+import java.nio.ByteBuffer
 
 /**
  * The container's native world: the JIT, the guest heap and the archive's ARMv7
@@ -71,6 +77,9 @@ internal object GuestNatives {
      * Answers the version the archive returned, or -1 when the library has no
      * pending entry. Throws [UnsatisfiedLinkError] when the entry refuses, the
      * way a failed load fails on the platform.
+     *
+     * Call it holding the [Runtime]'s monitor, as Runtime.loadLibrary0 holds it
+     * around findLibrary: [load] takes the same one, so loads run one at a time.
      */
     external fun libraryLoaded(name: String): Int
 
@@ -87,7 +96,10 @@ internal object GuestNatives {
      */
     @JvmStatic
     fun load(path: String) {
-        when (val answer = loadFromPath(path)) {
+        // Held as Runtime.load0, which this replaces, holds it. System.loadLibrary
+        // holds the same monitor, so the two loads cannot deadlock on each other.
+        val answer = synchronized(Runtime.getRuntime()) { loadFromPath(path) }
+        when (answer) {
             // Taken by the guest's linker.
             null -> Unit
             // Not an ARMv7 image: the platform names that problem precisely.
@@ -110,6 +122,24 @@ internal object GuestNatives {
      * runs with the container's activity as its Java side.
      */
     external fun create(surface: Surface?)
+
+    /**
+     * Prepares the archive's own 64-bit activity, the one the platform would run
+     * on a device of this architecture. The library is a real image of this
+     * process, not a guest one: [create] maps it, builds the ANativeActivity the
+     * platform would have built and calls the entry the archive exports. The
+     * asset manager has to carry the archive's APK path, because the activity
+     * reads its assets itself; the three roots are the real directories the
+     * archive opens its data, save files and expansion files from.
+     */
+    external fun hostImage(
+        library: String,
+        assets: AssetManager,
+        internalPath: String,
+        externalPath: String,
+        obbPath: String,
+        sdk: Int,
+    ): String
 
     /** The surface exists: the archive's ANativeActivity gets its window. */
     external fun windowCreated(surface: Surface?)
@@ -167,6 +197,17 @@ internal object GuestNatives {
     external fun lifecycle(event: Int)
 
     /**
+     * Initialises the vendor library an archive carries, the way the platform
+     * of its own device does before an application's threads start.
+     *
+     * It is called from a thread of the archive's class loader (see the
+     * platform dex), because the library finds its Java half by name through
+     * the calling class's loader, and returns the status the library reports:
+     * zero when it is ready, anything else when it is not.
+     */
+    external fun nvsiInit(): Int
+
+    /**
      * Sets the guest Activity's mUiThread, which Activity.attach() normally does.
      * The platform denies this application's classes the reflection that field
      * needs, so native code writes it from a thread without Java frames there.
@@ -180,4 +221,102 @@ internal object GuestNatives {
      * how the container keeps both inside the guest.
      */
     external fun setActivityParent(activity: Activity, parent: Activity): Boolean
+
+    /**
+     * Delivers a result the platform would have sent to the guest activity.
+     *
+     * A guest activity is attached by hand and has no ActivityClientRecord, so
+     * ActivityThread never routes a result back to it. A permission request is
+     * one the container answers itself, and its result has to enter the
+     * framework through the activity's own dispatcher, which is what finds the
+     * requesting fragment by who-id and calls its onRequestPermissionsResult.
+     * The dispatcher is hidden from this application by the non-SDK policy, so
+     * native code resolves it without Java frames on the stack and invokes it
+     * from the thread that calls this method, which must be the main one. `who`
+     * is the framework's result target, prefix included, as the instrumentation
+     * received it.
+     */
+    external fun dispatchActivityResult(
+        activity: Activity,
+        who: String,
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?,
+    ): Boolean
+
+    /**
+     * Presents this process as the archive's own. The kernel answers
+     * `/proc/self/cmdline` from the argv strings the process was started with,
+     * and guest code reads that file to decide which of its own processes it
+     * runs in: an archive whose provider is declared in another process refuses
+     * its own callers otherwise. The name is the one the archive's manifest
+     * declares, never the container's package.
+     */
+    external fun setProcessName(name: String): Boolean
+
+    /**
+     * Whether this archive may reach the network. The guest's sockets are
+     * answered by the container, so a single application can be kept offline
+     * while the device stays connected. Call before the guest starts: the
+     * kernel reads the choice when it is built.
+     */
+    external fun network(enabled: Boolean)
+
+    /**
+     * How the finished frame reaches the panel: zero leaves it exactly as the
+     * guest drew it, one sharpens it, two runs SMAA over it (see GuestImage).
+     * Called before the guest starts, because the native side reads it when the
+     * guest's context is created.
+     *
+     * `probePath` is where the run writes down the GL API the guest asked EGL
+     * for (see GuestImage.record), so the archive's page can say whether the
+     * pass can do anything for it.
+     */
+    external fun imageEnhance(mode: Int, probePath: String)
+
+    private val directReleases = ReferenceQueue<ByteBuffer>()
+    private val directBlocks = HashMap<PhantomReference<ByteBuffer>, Long>()
+
+    /**
+     * A direct buffer that lives where the guest's own machine code can see it.
+     *
+     * A buffer from the Java heap is mirrored into the guest arena on first use,
+     * and the mirror only travels back when the guest asks for the address
+     * again. An archive that hands the buffer to native code once and keeps
+     * writing through that address -- the way a video decoder fills its frame
+     * buffer -- writes into the mirror while the framework reads the untouched
+     * heap copy: the picture is black although every call succeeded. Allocating
+     * inside the arena removes the mirror, so both sides own one block.
+     *
+     * The release is tied to the buffer's reachability, not to a call the guest
+     * may never make: a phantom reference puts the address back once the Java
+     * object is gone. Falling back to the framework's allocator keeps an archive
+     * working when the arena is full.
+     */
+    @JvmStatic
+    fun allocateDirect(size: Int): ByteBuffer {
+        val buffer = nativeAllocateDirect(size) ?: return ByteBuffer.allocateDirect(size)
+        val address = nativeAddress(buffer)
+        if (address != 0L) {
+            synchronized(directBlocks) {
+                drainDirectReleases()
+                directBlocks[PhantomReference(buffer, directReleases)] = address
+            }
+        }
+        return buffer
+    }
+
+    /** Runs the pending releases; the caller holds [directBlocks]. */
+    private fun drainDirectReleases() {
+        while (true) {
+            val reference = directReleases.poll() ?: return
+            directBlocks.remove(reference)?.let { nativeReleaseDirect(it) }
+        }
+    }
+
+    private external fun nativeAllocateDirect(size: Int): ByteBuffer?
+
+    private external fun nativeAddress(buffer: ByteBuffer): Long
+
+    private external fun nativeReleaseDirect(address: Long)
 }

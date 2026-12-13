@@ -5,12 +5,14 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <csignal>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <memory>
 #include <mutex>
 #include <string_view>
 #include <vector>
@@ -27,6 +29,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sched.h>
+#include <spawn.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
@@ -43,6 +46,8 @@
 #include <sys/time.h>
 #include <sys/timerfd.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <sys/un.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -66,8 +71,91 @@ constexpr std::uint32_t kMaxPath = 4096;
 // signal. Short enough that a collector notices inside a frame, long enough to
 // cost a parked thread nothing.
 constexpr long kFutexSliceNanoseconds = 50 * 1000 * 1000;
+
+// A wait that a guest signal must be able to end has to be entered in slices.
+// SendGuestSignal() wakes the thread with a host signal whose handler is empty
+// and the guest handler only runs at a safe point, so a signal that arrives
+// after the trap and before the host call is entered is slept through until the
+// full timeout expires -- the same lost wakeup the futex wait had. Every slice
+// re-checks the pending set, and a signal that arrived while the thread was
+// really blocked ends the call with EINTR after running its handler, exactly as
+// Linux does for poll, select and epoll (they are never restarted, whatever
+// SA_RESTART says). `wait_once` performs one bounded wait and answers the
+// syscall result: > 0 ready, 0 this slice expired, < 0 an error.
+template <typename WaitOnce>
+std::int32_t SliceWait(A32Machine& machine, std::int64_t timeout_nanoseconds,
+                       WaitOnce wait_once) {
+    constexpr std::int64_t kSliceNanoseconds = 50LL * 1000 * 1000;
+    const auto started = std::chrono::steady_clock::now();
+    // A zero timeout does not mean "the answer is no": it asks which
+    // descriptors are ready right now, without sleeping. Callers that poll to
+    // drain a socket or to test readiness between frames read that answer as
+    // "nothing happened yet" when the wait is skipped, and a resolver that
+    // only ever gets "nothing" spins on a socket the kernel keeps reporting
+    // readable. So the expired deadline gets one non-blocking pass, and only
+    // that pass returning zero is a timeout.
+    bool expired_pass = false;
+    for (;;) {
+        // A signal that arrived before this call, or during an earlier slice,
+        // has to be handled before the next wait rather than after it: a ready
+        // descriptor would otherwise be reported as readiness while the guest
+        // still owes its handler an EINTR.
+        if (machine.HasPendingSignal()) {
+            machine.RunSafePoint();
+            return -EINTR;
+        }
+        std::int64_t slice = kSliceNanoseconds;
+        if (timeout_nanoseconds >= 0) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - started)
+                                     .count();
+            const std::int64_t remaining = timeout_nanoseconds - elapsed;
+            if (remaining <= 0) {
+                if (expired_pass) {
+                    return 0;
+                }
+                expired_pass = true;
+                slice = 0;
+            } else {
+                slice = std::min(remaining, kSliceNanoseconds);
+            }
+        }
+        int milliseconds = static_cast<int>((slice + 999999) / 1000000);
+        if (slice > 0 && milliseconds <= 0) {
+            milliseconds = 1;
+        }
+        const std::int32_t result = wait_once(milliseconds);
+        if (result > 0) {
+            return result;
+        }
+        if (result < 0) {
+            return result;
+        }
+    }
+}
+// How often a sleeping thread re-checks for a deliverable signal. A sleep is
+// the one blocking call whose only wakeup is the container's own host signal,
+// so it re-wakes itself instead of trusting that signal to arrive.
+constexpr long kSleepSliceNanoseconds = 20 * 1000 * 1000;
 constexpr std::uint32_t kOLargeFile = 0x8000;  // 32-bit-only flag
 constexpr std::uint32_t kAtEmptyPath = 0x1000;
+
+// Whether a peer is outside the machine. A guest that was told to stay offline
+// keeps the loopback and the platform's local sockets: a game enumerates its
+// own interfaces and talks to its launcher over those, and holding them back
+// would break more than the network.
+bool IsPublicInetPeer(const sockaddr_storage& peer) {
+    if (peer.ss_family == AF_INET) {
+        const auto* v4 = reinterpret_cast<const sockaddr_in*>(&peer);
+        // 127.0.0.0/8, read as bytes: the first octet is the one that decides.
+        return reinterpret_cast<const std::uint8_t*>(&v4->sin_addr)[0] != 127;
+    }
+    if (peer.ss_family == AF_INET6) {
+        const auto* v6 = reinterpret_cast<const sockaddr_in6*>(&peer);
+        return !IN6_IS_ADDR_LOOPBACK(&v6->sin6_addr);
+    }
+    return false;
+}
 
 // clone() flags used by bionic's pthreads and by everything that wraps it.
 constexpr std::uint32_t kCloneVm = 0x00000100;
@@ -95,6 +183,10 @@ constexpr std::uint32_t kArmbatProperty = kArmNrBase + 0x102;
 // ARM uses the asm-generic syscall table, so these numbers are stable.
 enum SyscallNumber : std::uint32_t {
     kSysExit = 1,
+    // The only exec a 32-bit game does is the one inside system()/popen(): it
+    // shells out and reads the result. The child runs as a host process, which
+    // the platform's own policy allows for our domain.
+    kSysExecve = 11,
     // A game that downloads maps or mods into its own folder sets the working
     // directory there and then names files relative to it.
     kSysChdir = 12,
@@ -121,6 +213,10 @@ enum SyscallNumber : std::uint32_t {
     kSysGetppid = 64,
     kSysSigaction = 67,
     kSysSetrlimit = 75,
+    // vfork is what bionic's system() uses: the child shares this address space
+    // and the parent waits for it, which is exactly what a cloned machine over
+    // the same arena gives. fork()'s copy of 4 GiB is not something to attempt.
+    kSysVfork = 190,
     // ARM kept the 32-bit `ugetrlimit` and bionic calls it directly, so a
     // guest that asks for a limit through `getrlimit` never reaches prlimit64.
     kSysUgetrlimit = 191,
@@ -131,6 +227,7 @@ enum SyscallNumber : std::uint32_t {
     kSysStat = 106,
     kSysLstat = 107,
     kSysFstat = 108,
+    kSysWait4 = 114,
     kSysUname = 122,
     kSysMprotect = 125,
     kSysSigprocmask = 126,
@@ -180,6 +277,7 @@ enum SyscallNumber : std::uint32_t {
     kSysEventfd2 = 356,
     kSysEpollCreate1 = 357,
     kSysDup3 = 358,
+    kSysPipe = 42,
     kSysPipe2 = 359,
     kSysPrlimit64 = 369,
     kSysGetrandom = 384,
@@ -268,10 +366,115 @@ enum SyscallNumber : std::uint32_t {
     // network thread, for one -- lands here instead of on 252.
     kSysEpollPwait = 346,
     kSysTimerfdCreate = 350,
-    kSysTimerfdSettime = 351,
-    kSysTimerfdGettime = 352,
-    kSysPselect6 = 400,
+    // ARM puts eventfd on 351 and fallocate on 352; timerfd's other two are
+    // 353 and 354. Numbering them straight after timerfd_create left every
+    // guest timerfd_settime and timerfd_gettime answering ENOSYS, so a guest
+    // got a descriptor from timerfd_create that it could never arm or read,
+    // and an eventfd or fallocate call landed in a timerfd handler that read
+    // its own arguments as itimerspec pointers.
+    kSysTimerfdSettime = 353,
+    kSysTimerfdGettime = 354,
+    // 335/336 are the ARM numbers for pselect6/ppoll; bionic's select() and
+    // poll() wrappers land on exactly these two. Naming pselect6 400 left
+    // every guest select() answering ENOSYS.
+    kSysPselect6 = 335,
 };
+
+// The watchdog prints the host call a thread is stopped in. Syscalls used to be
+// the one unnamed path, so a guest thread inside a handler read as "doing
+// nothing" - exactly the wrong conclusion when a startup stalls. Only calls that
+// can wait or dominate a frame are named here: the number is already in the same
+// log line, and naming all four hundred would just be a second copy of the table
+// above.
+const char* SyscallLabel(std::uint32_t number) {
+    switch (number) {
+        case kSysRead: return "read";
+        case kSysWrite: return "write";
+        case kSysOpen: return "open";
+        case kSysOpenat: return "openat";
+        case kSysClose: return "close";
+        case kSysIoctl: return "ioctl";
+        case kSysFcntl: return "fcntl";
+        case kSysFcntl64: return "fcntl64";
+        case kSysFsync: return "fsync";
+        case kSysFdatasync: return "fdatasync";
+        case kSysSync: return "sync";
+        case kSysPread64: return "pread64";
+        case kSysReadv: return "readv";
+        case kSysWritev: return "writev";
+        case kSysGetdents64: return "getdents64";
+        case kSysMmap2: return "mmap2";
+        case kSysMunmap: return "munmap";
+        case kSysMprotect: return "mprotect";
+        case kSysBrk: return "brk";
+        case kSysMadvise: return "madvise";
+        case kSysMsync: return "msync";
+        case kSysClone: return "clone";
+        case kSysFutex: return "futex";
+        case kSysNanosleep: return "nanosleep";
+        case kSysClockNanosleep: return "clock_nanosleep";
+        case kSysPoll: return "poll";
+        case kSysPpoll: return "ppoll";
+        case kSysSelect: return "select";
+        case kSysPselect6: return "pselect6";
+        case kSysEpollWait: return "epoll_wait";
+        case kSysEpollPwait: return "epoll_pwait";
+        case kSysEpollCtl: return "epoll_ctl";
+        case kSysEpollCreate1: return "epoll_create1";
+        case kSysSocket: return "socket";
+        case kSysConnect: return "connect";
+        case kSysBind: return "bind";
+        case kSysListen: return "listen";
+        case kSysAccept: return "accept";
+        case kSysAccept4: return "accept4";
+        case kSysRecvfrom: return "recvfrom";
+        case kSysRecvmsg: return "recvmsg";
+        case kSysSendto: return "sendto";
+        case kSysSendmsg: return "sendmsg";
+        case kSysClockGettime: return "clock_gettime";
+        case kSysGettimeofday: return "gettimeofday";
+        case kSysSchedSetaffinity: return "sched_setaffinity";
+        case kSysSchedSetscheduler: return "sched_setscheduler";
+        case kSysSetrlimit: return "setrlimit";
+        case kSysPrlimit64: return "prlimit64";
+        case kSysRtSigprocmask: return "rt_sigprocmask";
+        case kSysSigprocmask: return "sigprocmask";
+        case kSysRtSigaction: return "rt_sigaction";
+        case kSysGetrandom: return "getrandom";
+        case kSysStat64: return "stat64";
+        case kSysFstat64: return "fstat64";
+        case kSysGetcwd: return "getcwd";
+        case kSysUnlink: return "unlink";
+        case kSysUnlinkat: return "unlinkat";
+        case kSysMkdir: return "mkdir";
+        case kSysMkdirat: return "mkdirat";
+        case kSysRename: return "rename";
+        case kSysRenameat: return "renameat";
+        default: break;
+    }
+    return nullptr;
+}
+
+// Stable label for everything else, formatted once: this runs in the guest's
+// syscall path, so nothing here may allocate or grow.
+const char* SyscallLabelOrNumber(std::uint32_t number) {
+    if (const char* named = SyscallLabel(number); named != nullptr) {
+        return named;
+    }
+    if (number >= kArmNrBase) {
+        return "private syscall";
+    }
+    constexpr std::uint32_t kSlots = 512;
+    static char storage[kSlots][16];
+    static const bool formatted = [] {
+        for (std::uint32_t i = 0; i < kSlots; ++i) {
+            std::snprintf(storage[i], sizeof(storage[i]), "syscall %u", i);
+        }
+        return true;
+    }();
+    (void)formatted;
+    return number < kSlots ? storage[number] : "syscall";
+}
 
 std::int32_t ClampSize(ssize_t value) {
     return static_cast<std::int32_t>(std::min<ssize_t>(value, INT32_MAX));
@@ -610,6 +813,24 @@ std::uint32_t BuildGuestControl(GuestArena& arena, const void* control, std::siz
     return static_cast<std::uint32_t>(written);
 }
 
+// Copies a socket address back to the guest the way the kernel copies it to a
+// process. The length the kernel reports is the address's real size and not
+// what it wrote: ask getsockname for an AF_INET6 name with a sockaddr_in and it
+// answers 28 while filling 16, which is how a guest learns its buffer was too
+// small. Only the capacity the guest offered was range-checked, so that is the
+// most that may be copied here; writing the reported length instead put the
+// whole address into the shorter buffer the guest handed over. The caller still
+// reports the real size in the guest's length word, as the kernel does.
+void CopyGuestSockaddr(GuestArena& arena, std::uint32_t address, std::uint32_t capacity,
+                       const sockaddr_storage& value, socklen_t reported) {
+    if (address == 0 || capacity == 0 || reported == 0) {
+        return;
+    }
+    const std::size_t copied =
+        std::min<std::size_t>(static_cast<std::size_t>(reported), capacity);
+    std::memcpy(arena.Ptr(address), &value, copied);
+}
+
 
 // The machine whose thread is inside a syscall right now. Handlers that act on
 // thread state (clone, TLS, cache flush) must use this one, not the machine the
@@ -624,9 +845,74 @@ thread_local A32Machine* t_calling_machine = nullptr;
 // hang. bionic's _exit has no code after it that is meant to run.
 thread_local bool t_halt_requested = false;
 
+// A vfork() the child has not finished yet. The child shares the parent's
+// address space and the parent is parked inside the syscall until the child
+// execs or exits, so the parent needs somewhere the child can leave the status:
+// one of these, handed to the child through CloneStart::token.
+struct VforkState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool finished = false;
+    std::int32_t status = 0;
+};
+
+// Set on the child's own host thread by AttachCloneToken.
+thread_local bool t_vfork_child = false;
+thread_local std::shared_ptr<VforkState> t_vfork_state;
+
+// The parent's last finished child, waiting for wait4. vfork already waited for
+// the child to exec, so by the time system() calls waitpid the status is known.
+thread_local std::uint32_t t_vfork_pid = 0;
+thread_local std::int32_t t_vfork_status = 0;
+
 A32Machine& CallingMachine(A32Machine& fallback) {
     return t_calling_machine != nullptr ? *t_calling_machine : fallback;
 }
+
+// Runs a host program on behalf of a vfork child. posix_spawn rather than
+// fork+exec: this process has thirty guest threads parked in syscalls most of
+// the time, and fork() would copy the page tables of a 4 GiB arena first.
+//
+// The child inherits our descriptors, so whatever the program writes to stdout
+// lands where a shell redirection or a pipe put it. The return value is a Linux
+// wait status, the same encoding the guest's own wait4 hands back.
+std::int32_t RunHostProgram(const std::string& path, const std::vector<std::string>& argv,
+                            const std::vector<std::string>& envp) {
+    std::vector<char*> args;
+    args.reserve(argv.size() + 1);
+    for (const std::string& item : argv) {
+        args.push_back(const_cast<char*>(item.c_str()));
+    }
+    args.push_back(nullptr);
+    std::vector<char*> environment;
+    for (const std::string& item : envp) {
+        environment.push_back(const_cast<char*>(item.c_str()));
+    }
+    environment.push_back(nullptr);
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        return 127 << 8;
+    }
+    pid_t pid = 0;
+    const int error = posix_spawn(&pid, path.c_str(), &actions, nullptr, args.data(),
+                                  environment.size() > 1 ? environment.data() : nullptr);
+    posix_spawn_file_actions_destroy(&actions);
+    if (error != 0) {
+        // One line: an exec the platform refuses (SELinux, a missing binary) is
+        // otherwise invisible, and the guest only sees a command that "failed".
+        ARMBAT_LOG_ERROR("Armbat", "exec: %s: %s", path.c_str(), std::strerror(error));
+        return 127 << 8;
+    }
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return 127 << 8;
+        }
+    }
+    return status;
+}
+
+std::atomic_bool g_vfork_logged{false};
 
 // Threads parked in futex right now. A wait that outlives a few seconds is
 // either a deadlock or a wakeup the container lost, and the table says who else
@@ -911,8 +1197,12 @@ bool GuestKernel::Handle(std::uint32_t svc, A32Machine& machine) {
         ARMBAT_ZONE_RENAME_IF(armbat_zone, trace_label, static_cast<std::size_t>(trace_length));
     }
 #endif
+    // Named for the watchdog: a handler can wait (futex, epoll, a socket read) and
+    // then the thread has to say so, or it reads as idle.
+    machine.SetHleCall(SyscallLabelOrNumber(number));
     const std::int32_t result = number >= kArmNrBase ? DispatchPrivate(number, args)
                                                      : Dispatch(number, args);
+    machine.SetHleCall(nullptr);
     machine.SetReg(0, static_cast<std::uint32_t>(result));
 
     // The first use of each syscall, once: a startup that stops making progress
@@ -1097,11 +1387,295 @@ void GuestKernel::TrackGuestFd(int fd, DescriptionLock description, bool read_on
 }
 
 void GuestKernel::ForgetGuestFd(int fd) {
+    {
+        const std::lock_guard ashmem(ashmem_mutex_);
+        ashmem_regions_.erase(fd);
+    }
     const std::lock_guard lock(fds_mutex_);
     guest_fds_.erase(fd);
     // The fallback entry remembers the file type of whatever this number was;
     // the next owner of the number is a different file.
     fallback_descriptions_.erase(fd);
+}
+
+bool GuestKernel::ReadGuestWord(std::uint32_t address, std::uint32_t* value) {
+    if (value == nullptr || !arena_.IsMapped(address, sizeof(std::uint32_t))) {
+        return false;
+    }
+    std::memcpy(value, arena_.Ptr(address), sizeof(*value));
+    return true;
+}
+
+namespace {
+
+std::int64_t MonotonicMillis() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+std::string DescribePeerAddress(const sockaddr_storage& peer) {
+    char text[48];
+    if (peer.ss_family == AF_INET) {
+        const auto* v4 = reinterpret_cast<const sockaddr_in*>(&peer);
+        const std::uint32_t address = ntohl(v4->sin_addr.s_addr);
+        std::snprintf(text, sizeof(text), "%u.%u.%u.%u:%u", (address >> 24) & 0xFFu,
+                      (address >> 16) & 0xFFu, (address >> 8) & 0xFFu, address & 0xFFu,
+                      static_cast<unsigned>(ntohs(v4->sin_port)));
+    } else if (peer.ss_family == AF_INET6) {
+        std::snprintf(text, sizeof(text), "inet6");
+    } else {
+        std::snprintf(text, sizeof(text), "family%u",
+                      static_cast<unsigned>(peer.ss_family));
+    }
+    return text;
+}
+
+}  // namespace
+
+void GuestKernel::NetTraceConnect(int fd, const std::string& peer, std::int64_t opened_ms) {
+    if (fd < 0 || fd >= kNetTraceSlots) {
+        return;
+    }
+    NetTrace& trace = net_trace_[fd];
+    {
+        // The descriptor slot may still describe the connection this one
+        // replaces. Every field is rewritten under the lock the watchdog takes,
+        // so a summary can never mix the old connection with the new one.
+        const std::lock_guard lock(net_trace_mutex_);
+        std::snprintf(trace.peer, sizeof(trace.peer), "%s", peer.c_str());
+        trace.owner_tid = static_cast<int>(::gettid());
+        trace.rx.store(0, std::memory_order_relaxed);
+        trace.tx.store(0, std::memory_order_relaxed);
+        trace.opened_ms.store(opened_ms, std::memory_order_relaxed);
+        trace.first_tx.store(false, std::memory_order_relaxed);
+        trace.first_rx.store(false, std::memory_order_relaxed);
+        trace.active.store(true, std::memory_order_release);
+        net_summary_ms_[fd].store(0, std::memory_order_relaxed);
+    }
+}
+
+void GuestKernel::NetTraceBytes(int fd, bool sending, std::int64_t bytes) {
+    if (fd < 0 || fd >= kNetTraceSlots || bytes <= 0) {
+        return;
+    }
+    NetTrace& trace = net_trace_[fd];
+    // The counter belongs to the connection that is in the slot now: taken under
+    // the same lock a connect uses to reset the slot, so a transfer from the
+    // previous owner of this descriptor cannot land in the new connection's
+    // totals.
+    const std::lock_guard lock(net_trace_mutex_);
+    if (!trace.active.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (sending) {
+        trace.tx.fetch_add(static_cast<std::uint64_t>(bytes), std::memory_order_relaxed);
+    } else {
+        trace.rx.fetch_add(static_cast<std::uint64_t>(bytes), std::memory_order_relaxed);
+    }
+}
+
+void GuestKernel::NetTraceFirstBytes(int fd, bool sending, const void* data,
+                                     std::size_t size) {
+    if (fd < 0 || fd >= kNetTraceSlots || data == nullptr || size == 0) {
+        return;
+    }
+    NetTrace& trace = net_trace_[fd];
+    // The payload stays out of the log: it can carry URLs, account identifiers
+    // or anything else the app sends, and nothing in it is needed to name the
+    // direction of a failure. The first byte already says whether the peer is
+    // speaking TLS (0x16 handshake, 0x15 alert, 0x17 application data) or a
+    // plain-text protocol, which is the whole question this trace answers.
+    const unsigned first = static_cast<const unsigned char*>(data)[0];
+    const char* kind = "other";
+    if (first == 0x16) {
+        kind = "tls-handshake";
+    } else if (first == 0x15) {
+        kind = "tls-alert";
+    } else if (first == 0x17) {
+        kind = "tls-app";
+    } else if (first >= 0x41 && first <= 0x5a) {
+        kind = "text-protocol";
+    }
+    char peer[48] = {};
+    {
+        // The flag and the description are read under the lock a connect resets
+        // the slot under: the old owner of this descriptor cannot mark the new
+        // connection's first packet as already seen, or describe it as its own.
+        const std::lock_guard lock(net_trace_mutex_);
+        if (!trace.active.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::atomic<bool>& seen = sending ? trace.first_tx : trace.first_rx;
+        if (seen.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        std::memcpy(peer, trace.peer, sizeof(peer));
+    }
+    ARMBAT_LOG_INFO("Armbat", "net first%s fd=%d peer=%s type=%s", sending ? " tx" : " rx", fd,
+                    peer, kind);
+}
+
+void GuestKernel::NetTraceClose(int fd) {
+    if (fd < 0 || fd >= kNetTraceSlots) {
+        return;
+    }
+    NetTrace& trace = net_trace_[fd];
+    char peer[48] = {};
+    int owner_tid = 0;
+    std::uint64_t tx = 0;
+    std::uint64_t rx = 0;
+    std::int64_t life = 0;
+    {
+        // The whole slot is copied under the lock a connect resets it under: a
+        // descriptor that is closed and reopened cannot be logged half as the
+        // connection it used to be.
+        const std::lock_guard lock(net_trace_mutex_);
+        if (!trace.active.exchange(false, std::memory_order_acq_rel)) {
+            return;
+        }
+        std::memcpy(peer, trace.peer, sizeof(peer));
+        owner_tid = trace.owner_tid;
+        tx = trace.tx.load(std::memory_order_relaxed);
+        rx = trace.rx.load(std::memory_order_relaxed);
+        life = MonotonicMillis() - trace.opened_ms.load(std::memory_order_relaxed);
+        net_summary_ms_[fd].store(0, std::memory_order_relaxed);
+    }
+    ARMBAT_LOG_INFO("Armbat", "net fd=%d peer=%s owner=%d live=%lldms tx=%llu rx=%llu", fd,
+                    peer, owner_tid, static_cast<long long>(life),
+                    static_cast<unsigned long long>(tx),
+                    static_cast<unsigned long long>(rx));
+}
+
+void GuestKernel::NetTraceSummary() {
+    const std::int64_t now = MonotonicMillis();
+    for (int fd = 0; fd < kNetTraceSlots; ++fd) {
+        NetTrace& trace = net_trace_[fd];
+        char peer[48] = {};
+        std::uint64_t tx = 0;
+        std::uint64_t rx = 0;
+        std::int64_t age = 0;
+        {
+            // Everything this line reports is copied under the slot's lock, so
+            // the numbers and the description always belong to one connection.
+            const std::lock_guard lock(net_trace_mutex_);
+            if (!trace.active.load(std::memory_order_acquire)) {
+                continue;
+            }
+            tx = trace.tx.load(std::memory_order_relaxed);
+            rx = trace.rx.load(std::memory_order_relaxed);
+            age = now - trace.opened_ms.load(std::memory_order_relaxed);
+            std::memcpy(peer, trace.peer, sizeof(peer));
+            // A socket that just connected is normal; one that has lived through
+            // a tick without moving a byte is the one the guest forgot.
+            if (tx + rx == 0 && age < 5000) {
+                continue;
+            }
+            // This runs on every watchdog tick, and a long-lived connection
+            // would otherwise repeat the same line every five seconds. One line
+            // per socket per half minute still shows a socket that never closes.
+            if (now - net_summary_ms_[fd].load(std::memory_order_relaxed) < 30000) {
+                continue;
+            }
+            net_summary_ms_[fd].store(now, std::memory_order_relaxed);
+        }
+        ARMBAT_LOG_INFO("Armbat", "net live fd=%d peer=%s age=%lldms tx=%llu rx=%llu", fd,
+                        peer, static_cast<long long>(age),
+                        static_cast<unsigned long long>(tx),
+                        static_cast<unsigned long long>(rx));
+    }
+}
+
+int GuestKernel::CreateAshmemRegion() {
+    // The device node was a factory for anonymous files: open() returned a
+    // descriptor that had no name in the file system and became a region once
+    // its size was set. A memfd is that object on a modern platform, so the
+    // guest's mmap(), ftruncate() and close() keep working unchanged.
+    const int fd = ::memfd_create("armbat-ashmem", 0);
+    if (fd < 0) {
+        return -errno;
+    }
+    TrackGuestFd(fd);
+    {
+        const std::lock_guard ashmem(ashmem_mutex_);
+        ashmem_regions_.try_emplace(fd);
+    }
+    return fd;
+}
+
+bool GuestKernel::AshmemIoctl(int fd, std::uint32_t request, std::uint32_t argument,
+                              std::int32_t* result) {
+    // The requests the old driver answered, with the numbers its 32-bit API
+    // produced: _IOW/_IO over the __ASHMEMIOC type. The 64-bit size variants
+    // are accepted as well, so a 64-bit guest would not need its own list.
+    constexpr std::uint32_t kSetName = 0x41007701;
+    constexpr std::uint32_t kSetSize = 0x40047703;
+    constexpr std::uint32_t kSetSize64 = 0x40087703;
+    constexpr std::uint32_t kGetSize = 0x00007704;
+    constexpr std::uint32_t kSetProtection = 0x40047705;
+    constexpr std::uint32_t kSetProtection64 = 0x40087705;
+    constexpr std::uint32_t kGetProtection = 0x00007706;
+    constexpr std::uint32_t kPin = 0x40087707;
+    constexpr std::uint32_t kUnpin = 0x40087708;
+    if (((request >> 8) & 0xFF) != 0x77) {
+        return false;
+    }
+    const std::lock_guard lock(ashmem_mutex_);
+    const auto found = ashmem_regions_.find(fd);
+    if (found == ashmem_regions_.end()) {
+        return false;
+    }
+    AshmemRegion& region = found->second;
+    switch (request) {
+    case kSetName: {
+        std::string name;
+        if (!ReadString(argument, name)) {
+            *result = -EFAULT;
+            return true;
+        }
+        region.name = std::move(name);
+        *result = 0;
+        return true;
+    }
+    case kSetSize:
+    case kSetSize64:
+        if (argument == 0) {
+            *result = -EINVAL;
+            return true;
+        }
+        if (::ftruncate(fd, static_cast<off_t>(argument)) != 0) {
+            *result = -errno;
+            return true;
+        }
+        region.size = argument;
+        *result = 0;
+        return true;
+    case kGetSize:
+        *result = static_cast<std::int32_t>(region.size);
+        return true;
+    case kSetProtection:
+    case kSetProtection64:
+        region.protection = argument;
+        *result = 0;
+        return true;
+    case kGetProtection:
+        *result = static_cast<std::int32_t>(region.protection);
+        return true;
+    case kPin:
+    case kUnpin:
+        // Pinning keeps pages resident on a driver that could swap them out.
+        // A memfd's pages live in the same page cache as any other mapping, so
+        // there is nothing to ask; the struct only has to be the guest's own.
+        if (!arena_.IsMapped(argument, 2 * sizeof(std::uint32_t))) {
+            *result = -EFAULT;
+            return true;
+        }
+        *result = 0;
+        return true;
+    default:
+        *result = -ENOTTY;
+        return true;
+    }
 }
 
 bool GuestKernel::IsGuestFd(int fd) const {
@@ -1204,6 +1778,7 @@ void GuestKernel::TracePath(const std::string& guest_path, const std::string& ho
         path_traces_.push_back(trace);
     }
 }
+
 // ---- module naming ---------------------------------------------------------
 
 void GuestKernel::NoteFileMapping(std::uint32_t base, std::uint32_t length, int fd,
@@ -1270,39 +1845,90 @@ void GuestKernel::ForgetPendingModules(std::uint32_t address, std::uint32_t leng
 }
 
 void GuestKernel::ForwardLogRecord(const void* data, std::size_t size) {
-    if (size < 8) {
+    // One record, as bionic's async-safe logger and liblog both writev() it: a
+    // packed header of u8 buffer id, u16 tid and two u32 timestamp words, then
+    // one priority byte, then the NUL-terminated tag and the message. The shape
+    // is fixed, so it is skipped and not guessed at: reading a header size out
+    // of the leading words left the eleven raw header bytes in front of every
+    // line, glued the tag onto the text, and reported the lot at Error.
+    constexpr std::size_t kHeaderBytes = 11;
+    constexpr std::size_t kTagOffset = kHeaderBytes + 1;
+    constexpr std::size_t kTagMax = 64;
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    if (size <= kTagOffset) {
         return;
     }
-    const auto* bytes = static_cast<const std::uint8_t*>(data);
-    // A logd record starts with u16 len and u16 hdr_size, followed by a
-    // logger_entry (28 bytes on this platform). The text is everything after
-    // the header; the exact convention differs between liblog versions, so the
-    // header size only narrows the guess and a non-printable guess is discarded.
-    std::uint16_t header = 0;
-    std::memcpy(&header, bytes + 2, sizeof(header));
-    std::size_t offset = 0;
-    if (header >= 20 && header <= 28) {
-        offset = 28;
-    } else if (header > 28 && static_cast<std::size_t>(header) + 4 <= size) {
-        offset = static_cast<std::size_t>(header) + 4;
+    // The event buffers hold a packed binary payload rather than a tag and a
+    // message, so there is no text in them to forward.
+    if (bytes[0] == 2 || bytes[0] == 5 || bytes[0] == 6) {
+        return;
     }
-    auto collect = [&](std::size_t from) {
-        std::string text;
-        for (std::size_t index = from; index < size; ++index) {
+    // A tag is non-empty, printable and terminated. Anything else means the
+    // record is not the shape above, and the whole of it is scanned for text
+    // instead of dropping a line that may be the only word about a failure.
+    const std::uint8_t priority = bytes[kHeaderBytes];
+    std::size_t tag_end = 0;
+    if (priority <= ANDROID_LOG_SILENT) {
+        const std::size_t limit = std::min(size, kTagOffset + kTagMax);
+        for (std::size_t index = kTagOffset; index < limit; ++index) {
             const std::uint8_t byte = bytes[index];
-            if (byte == '\n' || byte == '\t' || (byte >= 0x20 && byte < 0x7f)) {
-                text.push_back(static_cast<char>(byte));
+            if (byte == 0) {
+                if (index > kTagOffset) {
+                    tag_end = index;
+                }
+                break;
+            }
+            if (byte < 0x20 || byte >= 0x7f) {
+                break;
             }
         }
-        return text;
-    };
-    std::string text = collect(offset);
-    if (text.size() < 4 && offset != 0) {
-        text = collect(0);
     }
-    if (!text.empty()) {
+    const bool decoded = tag_end != 0;
+    std::string text;
+    text.reserve(size - (decoded ? tag_end : 0));
+    for (std::size_t index = decoded ? tag_end + 1 : 0; index < size; ++index) {
+        const std::uint8_t byte = bytes[index];
+        if (byte == 0) {
+            if (decoded) {
+                break;
+            }
+            continue;
+        }
+        if (byte == '\n' || byte == '\t' || (byte >= 0x20 && byte < 0x7f)) {
+            text.push_back(static_cast<char>(byte));
+        }
+    }
+    while (!text.empty() && (text.back() == '\n' || text.back() == ' ')) {
+        text.pop_back();
+    }
+    if (text.empty()) {
+        return;
+    }
+    if (!decoded) {
         ForwardStdio(2, text);
+        return;
     }
+    // The guest's own priority, so a warning from the linker reads as a warning
+    // and the configured level filters these the way it filters everything else.
+    LogLevel level = LogLevel::Info;
+    switch (priority) {
+    case ANDROID_LOG_VERBOSE:
+        level = LogLevel::Trace;
+        break;
+    case ANDROID_LOG_DEBUG:
+        level = LogLevel::Debug;
+        break;
+    case ANDROID_LOG_WARN:
+        level = LogLevel::Warn;
+        break;
+    case ANDROID_LOG_ERROR:
+    case ANDROID_LOG_FATAL:
+        level = LogLevel::Error;
+        break;
+    default:
+        break;
+    }
+    LogText(level, reinterpret_cast<const char*>(bytes) + kTagOffset, text);
 }
 
 std::int32_t GuestKernel::DispatchPrivate(std::uint32_t number, const std::uint32_t* args) {
@@ -1331,6 +1957,13 @@ std::int32_t GuestKernel::DispatchPrivate(std::uint32_t number, const std::uint3
         t_halt_requested = true;
         return 0;
     case kArmbatResolve: {
+        // The container is the guest's resolver: there is no netd behind it,
+        // so an archive kept offline has to fail the lookup here as well. If
+        // the host answered, the guest would learn the device is online from
+        // the one question it can ask.
+        if (!network_enabled_) {
+            return -EHOSTUNREACH;
+        }
         // The answer is packed as a count followed by one entry per address:
         // family, length, and the raw address. The guest shim turns it into
         // addrinfo with the guest's own allocator.
@@ -1339,6 +1972,52 @@ std::int32_t GuestKernel::DispatchPrivate(std::uint32_t number, const std::uint3
         std::string name;
         if (!ReadString(args[0], name) || name.empty()) {
             return -EINVAL;
+        }
+        // The native ad SDK resolves its own creative hosts; the Java block in
+        // GuestAds never sees them. Refuse the ad/CDN hosts here so the ad
+        // video fails and the SDK skips it. The archive's connectivity host
+        // (cloud.rovio.com) stays reachable, and so does every shared CDN
+        // (cloudfront.net among them): they also serve the game's own assets,
+        // and cutting one costs the game its textures, not just its ads.
+        //
+        // graph.facebook.com is deliberately absent: it is the Graph API that
+        // Facebook login and progress sync go through, and a resolver cannot
+        // tell an auction request from a login one -- the name is the same.
+        // an.facebook.com is the Audience Network ad server and stays blocked.
+        std::string lower = name;
+        for (char& c : lower) {
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+        }
+        static constexpr const char* kAdHosts[] = {
+            "cdn.rovio.com", "ads.rovio.com", "rovioads.com",
+            "unityads.unity3d.com", "unityads.unity3dusercontent.com",
+            "an.facebook.com", "vungle.com",
+            "fusepowered.com", "mopub.com", "adcolony.com",
+            "googleads.g.doubleclick.net", "pagead2.googlesyndication.com",
+            "pubads.g.doubleclick.net", "aax.amazon-adsystem.com",
+            "applovin.com", "chartboost.com", "heyzap.com",
+            "supersonicads.com", "ironsrc.com", "inmobi.com",
+            "startapp.com", "tapjoy.com", "tapjoyads.com", "smaato.net",
+            "millennialmedia.com",
+        };
+        for (const char* host : kAdHosts) {
+            const std::size_t length = std::strlen(host);
+            if (lower.size() < length ||
+                lower.compare(lower.size() - length, length, host) != 0) {
+                continue;
+            }
+            if (lower.size() == length || lower[lower.size() - length - 1] == '.') {
+                // An ad host has no address in this container: the SDK then
+                // reports the ad as unavailable instead of fetching a creative
+                // the engine is no longer waiting for.
+                static std::atomic<unsigned> refused{0};
+                if (refused.fetch_add(1) < 8) {
+                    ARMBAT_LOG_INFO("Armbat", "dns: ad host %s refused", name.c_str());
+                }
+                return -EHOSTUNREACH;
+            }
         }
         if (args[2] < 4 || !arena_.IsMapped(args[1], args[2])) {
             return -EFAULT;
@@ -1427,7 +2106,13 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const int fd = static_cast<int>(args[0]);
         const std::uint32_t buffer = args[1];
         const std::uint32_t count = std::min<std::uint32_t>(args[2], INT32_MAX);
-        return ReadInto(fd, buffer, count);
+        const std::int32_t result = ReadInto(fd, buffer, count);
+        if (result > 0) {
+            NetTraceBytes(fd, false, result);
+            NetTraceFirstBytes(fd, false, arena_.Ptr(buffer),
+                               static_cast<std::size_t>(result));
+        }
+        return result;
     }
 
     case kSysWrite: {
@@ -1450,6 +2135,8 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return -errno;
         }
         NoteWriteTo(fd);
+        NetTraceBytes(fd, true, result);
+        NetTraceFirstBytes(fd, true, arena_.Ptr(buffer), static_cast<std::size_t>(result));
         return ClampSize(result);
     }
 
@@ -1596,6 +2283,16 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         // explicit descriptor is resolved by the host against that descriptor,
         // as on a real kernel.
         path = ResolveAtPath(std::move(path), directory);
+        // Android 15+ keeps /dev/ashmem for compatibility but denies the open to
+        // every app: the policy names ashmem_device, and the platform moved
+        // shared memory to memfd. A guest built for the old API -- NVIDIA's
+        // launcher opens the device for the buffers its processes share --
+        // gets EACCES from the host, keeps a -1 descriptor, and then faults in
+        // the code that expected the region. Serve the device here as the
+        // memfd the platform would create anyway.
+        if (path == "/dev/ashmem") {
+            return CreateAshmemRegion();
+        }
         if (IsGuestMapsPath(path)) {
             const int maps = ServeMaps();
             if (maps < 0) {
@@ -1643,6 +2340,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             ForgetGuestFd(fd);
         }
         log_sockets_.erase(fd);
+        NetTraceClose(fd);
         const int result = ::close(fd);
         return result < 0 ? -errno : 0;
     }
@@ -2234,16 +2932,55 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         GuestTimespec guest{};
         std::memcpy(&guest, arena_.Ptr(request), sizeof(guest));
-        timespec host{guest.seconds, guest.nanoseconds};
-        if (::nanosleep(&host, &host) != 0) {
-            if (errno == EINTR && arena_.IsMapped(remaining, sizeof(GuestTimespec))) {
-                const GuestTimespec left{static_cast<std::int32_t>(host.tv_sec),
-                                         static_cast<std::int32_t>(host.tv_nsec)};
-                std::memcpy(arena_.Ptr(remaining), &left, sizeof(left));
-            }
-            return -errno;
+        if (guest.seconds < 0 || guest.nanoseconds < 0 ||
+            guest.nanoseconds >= 1000000000) {
+            return -EINVAL;
         }
-        return 0;
+        // A thread asleep here has to be reachable by the guest: a collector
+        // stops the world by signalling every thread and waiting for each to
+        // acknowledge, and a sleep whose only wakeup is the container's host
+        // signal never acknowledges -- the thread sleeps on, the collector waits
+        // forever, and every other thread waits behind it. Sleep in slices and
+        // answer a pending signal between them, exactly like the futex wait; the
+        // deadline keeps the caller's total sleep unchanged.
+        A32Machine& sleeper = CallingMachine(machine_);
+        timespec deadline{};
+        ::clock_gettime(CLOCK_MONOTONIC, &deadline);
+        deadline.tv_sec += guest.seconds;
+        deadline.tv_nsec += guest.nanoseconds;
+        while (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec += 1;
+            deadline.tv_nsec -= 1000000000L;
+        }
+        bool slept = false;
+        for (;;) {
+            timespec now{};
+            ::clock_gettime(CLOCK_MONOTONIC, &now);
+            std::int64_t left =
+                static_cast<std::int64_t>(deadline.tv_sec - now.tv_sec) * 1000000000LL +
+                (deadline.tv_nsec - now.tv_nsec);
+            if (left <= 0) {
+                return 0;
+            }
+            const std::int64_t requested_ns = left;
+            left = std::min(left, static_cast<std::int64_t>(kSleepSliceNanoseconds));
+            const timespec slice{static_cast<time_t>(left / 1000000000LL),
+                                 static_cast<long>(left % 1000000000LL)};
+            ::nanosleep(&slice, nullptr);
+            if (slept && sleeper.HasPendingSignal()) {
+                // nanosleep is never restarted by SA_RESTART: the handler runs
+                // at the safe point that follows this SVC and the caller sees
+                // EINTR with the time it had left.
+                if (remaining != 0 && arena_.IsMapped(remaining, sizeof(GuestTimespec))) {
+                    const GuestTimespec left_over{
+                        static_cast<std::int32_t>(requested_ns / 1000000000LL),
+                        static_cast<std::int32_t>(requested_ns % 1000000000LL)};
+                    std::memcpy(arena_.Ptr(remaining), &left_over, sizeof(left_over));
+                }
+                return -EINTR;
+            }
+            slept = true;
+        }
     }
 
     // futex: the guest's own lock words live in the arena, so the host kernel can
@@ -2777,7 +3514,51 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                 return 0;
             }
         }
-        return ::connect(fd, reinterpret_cast<const sockaddr*>(&guest), length) == 0 ? 0 : -errno;
+        sockaddr_storage peer{};
+        std::memcpy(&peer, &guest, std::min<std::size_t>(length, sizeof(peer)));
+        // No address-range blocking here: a shared CDN serves the game's own
+        // API and its ads from the same ranges, so refusing a /24 by address
+        // silently kills the game's TLS connections (measured on Rovio's
+        // backend at 54.192.35.31:443). Ads are refused by name in the resolver
+        // trap, where the name is known.
+        if (!network_enabled_) {
+            // The platform's resolver is a local socket, and its answers would
+            // come from the host's network, not the guest's: an archive kept
+            // offline has to fail resolution too. Every public peer answers
+            // ENETUNREACH, which is what an interface without a route says.
+            const bool dns_proxy =
+                guest.sun_family == AF_UNIX &&
+                (std::strncmp(guest.sun_path, "/dev/socket/dnsproxyd",
+                              sizeof(guest.sun_path)) == 0 ||
+                 (guest.sun_path[0] == '\0' &&
+                  std::strncmp(guest.sun_path + 1, "dnsproxyd",
+                              sizeof(guest.sun_path) - 1) == 0));
+            if (dns_proxy || IsPublicInetPeer(peer)) {
+                return -ENETUNREACH;
+            }
+        }
+        const std::int64_t connect_started = MonotonicMillis();
+        const int result = ::connect(fd, reinterpret_cast<const sockaddr*>(&guest), length);
+        const int error = errno;
+        if (peer.ss_family != AF_UNIX) {
+            const std::string described = DescribePeerAddress(peer);
+            if (result == 0) {
+                NetTraceConnect(fd, described, connect_started);
+            } else if (error == EINPROGRESS || error == EALREADY) {
+                // A non-blocking connect finishes in the poll that follows, and
+                // the socket is live from this point: trace it like a connected
+                // one, or every byte and close on that path goes unrecorded.
+                NetTraceConnect(fd, described, connect_started);
+                ARMBAT_LOG_INFO("Armbat", "net connect fd=%d peer=%s pending after=%lldms", fd,
+                                    described.c_str(),
+                                    static_cast<long long>(MonotonicMillis() - connect_started));
+            } else {
+                ARMBAT_LOG_INFO("Armbat", "net connect fd=%d peer=%s failed=%d after=%lldms",
+                                    fd, described.c_str(), error,
+                                    static_cast<long long>(MonotonicMillis() - connect_started));
+            }
+        }
+        return result == 0 ? 0 : -error;
     }
 
     // The rest of the descriptor's socket life. A game's multi-player and LAN
@@ -2831,7 +3612,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         TrackGuestFd(accepted);
         if (length != 0) {
-            std::memcpy(arena_.Ptr(address), &peer, peer_length);
+            CopyGuestSockaddr(arena_, address, length, peer, peer_length);
             std::memcpy(arena_.Ptr(length_address), &peer_length, sizeof(peer_length));
         }
         return accepted;
@@ -2860,7 +3641,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         if (result != 0) {
             return -errno;
         }
-        std::memcpy(arena_.Ptr(address), &local, local_length);
+        CopyGuestSockaddr(arena_, address, length, local, local_length);
         std::memcpy(arena_.Ptr(length_address), &local_length, sizeof(local_length));
         return 0;
     }
@@ -2940,6 +3721,11 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const ssize_t result = number == kSysSend
                                    ? ::send(fd, arena_.Ptr(buffer), length, flags)
                                    : ::recv(fd, arena_.Ptr(buffer), length, flags);
+        if (result > 0) {
+            NetTraceBytes(fd, number == kSysSend, result);
+            NetTraceFirstBytes(fd, number == kSysSend, arena_.Ptr(buffer),
+                               static_cast<std::size_t>(result));
+        }
         return result < 0 ? -errno : static_cast<std::int32_t>(result);
     }
 
@@ -2971,11 +3757,18 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                 return -EFAULT;
             }
             std::memcpy(&peer, arena_.Ptr(address), peer_length);
+            if (!network_enabled_ && IsPublicInetPeer(peer)) {
+                return -ENETUNREACH;
+            }
             const ssize_t result = ::sendto(fd, arena_.Ptr(buffer), length, flags,
                                             reinterpret_cast<const sockaddr*>(&peer), peer_length);
+            if (result > 0) {
+                NetTraceBytes(fd, true, result);
+            }
             return result < 0 ? -errno : static_cast<std::int32_t>(result);
         }
         const std::uint32_t length_address = args[5];
+        socklen_t peer_capacity = 0;
         if (length_address != 0) {
             if (!arena_.IsMapped(length_address, sizeof(std::uint32_t))) {
                 return -EFAULT;
@@ -2985,6 +3778,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                 (peer_length != 0 && address != 0 && !arena_.IsMapped(address, peer_length))) {
                 return -EFAULT;
             }
+            // recvfrom overwrites peer_length with the address's real size, so
+            // the capacity that was just range-checked has to be kept here.
+            peer_capacity = peer_length;
         }
         const ssize_t result =
             ::recvfrom(fd, arena_.Ptr(buffer), length, flags,
@@ -2993,8 +3789,11 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         if (result < 0) {
             return -errno;
         }
+        if (result > 0) {
+            NetTraceBytes(fd, false, result);
+        }
         if (length_address != 0) {
-            std::memcpy(arena_.Ptr(address), &peer, peer_length);
+            CopyGuestSockaddr(arena_, address, peer_capacity, peer, peer_length);
             std::memcpy(arena_.Ptr(length_address), &peer_length, sizeof(peer_length));
         }
         return static_cast<std::int32_t>(result);
@@ -3029,6 +3828,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             }
             if (sending) {
                 std::memcpy(&address, arena_.Ptr(guest.name), address_length);
+                if (!network_enabled_ && IsPublicInetPeer(address)) {
+                    return -ENETUNREACH;
+                }
             }
         }
         std::vector<char> control;
@@ -3059,6 +3861,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const ssize_t result = sending ? ::sendmsg(fd, &host, flags) : ::recvmsg(fd, &host, flags);
         if (result < 0) {
             return -errno;
+        }
+        if (result > 0) {
+            NetTraceBytes(fd, sending, result);
         }
         if (sending) {
             return static_cast<std::int32_t>(result);
@@ -3265,13 +4070,21 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         // The guest's sigset_t is a 4-byte mask and the kernel ABI carries 8;
         // the container never delivers guest signals, so the mask is dropped
         // here the same way the HLE epoll_pwait drops it.
-        const int result = number == kSysEpollPwait
-                               ? ::epoll_pwait(static_cast<int>(args[0]), host_events.data(),
-                                               max_events, static_cast<int>(args[3]), nullptr)
-                               : ::epoll_wait(static_cast<int>(args[0]), host_events.data(),
-                                              max_events, static_cast<int>(args[3]));
+        const int descriptor = static_cast<int>(args[0]);
+        const int timeout = static_cast<int>(args[3]);
+        const bool precise = number == kSysEpollPwait;
+        const std::int32_t result = SliceWait(
+            CallingMachine(machine_),
+            timeout < 0 ? -1 : static_cast<std::int64_t>(timeout) * 1000000,
+            [&](int slice_ms) -> std::int32_t {
+                const int ready =
+                    precise ? ::epoll_pwait(descriptor, host_events.data(), max_events, slice_ms,
+                                            nullptr)
+                            : ::epoll_wait(descriptor, host_events.data(), max_events, slice_ms);
+                return ready < 0 ? (errno == EINTR ? 0 : -errno) : ready;
+            });
         if (result < 0) {
-            return -errno;
+            return result;
         }
         for (int index = 0; index < result; ++index) {
             GuestEpollEvent guest{};
@@ -3326,6 +4139,25 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return -errno;
         }
         TrackGuestFd(result, description);
+        return 0;
+    }
+
+    case kSysPipe: {
+        // The old bionic/gnustl path calls pipe(2) directly; the modern one
+        // uses pipe2(2). Without this the call answers ENOSYS and the ad SDK's
+        // error path builds a thread object it cannot finish.
+        int fds[2] = {-1, -1};
+        if (::pipe(fds) != 0) {
+            return -errno;
+        }
+        if (!arena_.IsMapped(args[0], sizeof(fds))) {
+            ::close(fds[0]);
+            ::close(fds[1]);
+            return -EFAULT;
+        }
+        TrackGuestFd(fds[0]);
+        TrackGuestFd(fds[1]);
+        std::memcpy(arena_.Ptr(args[0]), fds, sizeof(fds));
         return 0;
     }
 
@@ -3443,6 +4275,12 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const int fd = static_cast<int>(args[0]);
         const std::uint32_t request = args[1];
         const std::uint32_t argument = args[2];
+        // A region the container serves for /dev/ashmem answers its control
+        // requests here: the host node is not openable by an app any more, and
+        // the memfd behind it has no driver to ask.
+        if (std::int32_t answer = 0; AshmemIoctl(fd, request, argument, &answer)) {
+            return answer;
+        }
         // What a socket asks its driver: how many bytes are waiting, whether it
         // is non-blocking, and the addresses of the interfaces it can broadcast
         // on. A LAN game asks all three before it opens its world to other
@@ -3561,7 +4399,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         return memory_.Advise(args[0], args[1], static_cast<int>(args[2]));
 
     case kSysClockNanosleep: {
-        const int clock = static_cast<int>(args[0]);
+        const clockid_t clock = static_cast<clockid_t>(args[0]);
         const int flags = static_cast<int>(args[1]);
         const std::uint32_t request = args[2];
         const std::uint32_t remain = args[3];
@@ -3570,18 +4408,63 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         GuestTimespec guest{};
         std::memcpy(&guest, arena_.Ptr(request), sizeof(guest));
-        const struct timespec host = ToHostTimespec(guest);
-        struct timespec left{};
-        const int result = ::clock_nanosleep(static_cast<clockid_t>(clock), flags, &host, &left);
-        if (result != 0) {
+        if (guest.seconds < 0 || guest.nanoseconds < 0 ||
+            guest.nanoseconds >= 1000000000) {
+            return -EINVAL;
+        }
+        // Same slicing as nanosleep, for the same reason: a sleeping thread has
+        // to be able to answer a signal. A relative request becomes an absolute
+        // deadline in the caller's clock once, so every slice is the same call.
+        A32Machine& sleeper = CallingMachine(machine_);
+        timespec deadline{};
+        if (::clock_gettime(clock, &deadline) != 0) {
+            return -errno;
+        }
+        if ((flags & TIMER_ABSTIME) != 0) {
+            deadline.tv_sec = guest.seconds;
+            deadline.tv_nsec = guest.nanoseconds;
+        } else {
+            deadline.tv_sec += guest.seconds;
+            deadline.tv_nsec += guest.nanoseconds;
+        }
+        while (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec += 1;
+            deadline.tv_nsec -= 1000000000L;
+        }
+        bool slept = false;
+        for (;;) {
+            timespec now{};
+            ::clock_gettime(clock, &now);
+            std::int64_t left =
+                static_cast<std::int64_t>(deadline.tv_sec - now.tv_sec) * 1000000000LL +
+                (deadline.tv_nsec - now.tv_nsec);
+            if (left <= 0) {
+                return 0;
+            }
+            const std::int64_t requested_ns = left;
+            left = std::min(left, static_cast<std::int64_t>(kSleepSliceNanoseconds));
+            timespec slice{};
+            slice.tv_sec = now.tv_sec + static_cast<time_t>(left / 1000000000LL);
+            slice.tv_nsec = now.tv_nsec + static_cast<long>(left % 1000000000LL);
+            if (slice.tv_nsec >= 1000000000L) {
+                slice.tv_sec += 1;
+                slice.tv_nsec -= 1000000000L;
+            }
             // clock_nanosleep answers with the error itself, not -1/errno.
-            return -result;
+            const int result = ::clock_nanosleep(clock, TIMER_ABSTIME, &slice, nullptr);
+            if (result != 0 && result != EINTR) {
+                return -result;
+            }
+            if (slept && sleeper.HasPendingSignal()) {
+                if (remain != 0 && arena_.IsMapped(remain, sizeof(GuestTimespec))) {
+                    const GuestTimespec out{static_cast<std::int32_t>(requested_ns / 1000000000LL),
+                                            static_cast<std::int32_t>(requested_ns % 1000000000LL)};
+                    std::memcpy(arena_.Ptr(remain), &out, sizeof(out));
+                }
+                return -EINTR;
+            }
+            slept = true;
         }
-        if (remain != 0 && arena_.IsMapped(remain, sizeof(GuestTimespec))) {
-            const GuestTimespec out = FromHostTimespec(left);
-            std::memcpy(arena_.Ptr(remain), &out, sizeof(out));
-        }
-        return 0;
     }
 
     case kSysPoll: {
@@ -3591,8 +4474,13 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         if (count != 0 && !arena_.IsMapped(fds, count * sizeof(struct pollfd))) {
             return -EFAULT;
         }
-        const int result = ::poll(reinterpret_cast<struct pollfd*>(arena_.Ptr(fds)), count, timeout);
-        return result < 0 ? -errno : result;
+        auto* wait_entries = reinterpret_cast<struct pollfd*>(arena_.Ptr(fds));
+        return SliceWait(CallingMachine(machine_),
+                         timeout < 0 ? -1 : static_cast<std::int64_t>(timeout) * 1000000,
+                         [&](int slice_ms) -> std::int32_t {
+                             const int ready = ::poll(wait_entries, count, slice_ms);
+                             return ready < 0 ? (errno == EINTR ? 0 : -errno) : ready;
+                         });
     }
 
     case kSysPpoll: {
@@ -3609,14 +4497,28 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             }
             GuestTimespec guest{};
             std::memcpy(&guest, arena_.Ptr(timeout), sizeof(guest));
+            // Same reason as `select` below: a negative or out-of-range field
+            // would make the total negative, and SliceWait reads a negative
+            // timeout as "wait forever". Linux rejects such a timespec.
+            if (guest.seconds < 0 || guest.nanoseconds < 0 ||
+                guest.nanoseconds >= 1000000000) {
+                return -EINVAL;
+            }
             const std::int64_t total = static_cast<std::int64_t>(guest.seconds) * 1000 +
                                        (static_cast<std::int64_t>(guest.nanoseconds) + 999999) / 1000000;
             milliseconds = total > INT32_MAX ? INT32_MAX : static_cast<int>(total);
         }
         // The mask is not applied: no asynchronous signal is ever delivered
         // into guest code, so waiting with an empty one is the same wait.
-        const int result = ::poll(reinterpret_cast<struct pollfd*>(arena_.Ptr(fds)), count, milliseconds);
-        return result < 0 ? -errno : result;
+        auto* wait_entries = reinterpret_cast<struct pollfd*>(arena_.Ptr(fds));
+        const std::int32_t result = SliceWait(
+            CallingMachine(machine_),
+            milliseconds < 0 ? -1 : static_cast<std::int64_t>(milliseconds) * 1000000,
+            [&](int slice_ms) -> std::int32_t {
+                const int ready = ::poll(wait_entries, count, slice_ms);
+                return ready < 0 ? (errno == EINTR ? 0 : -errno) : ready;
+            });
+        return result;
     }
 
     case kSysSelect: {
@@ -3632,23 +4534,59 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             }
         }
         struct timeval host_timeout{};
-        struct timeval* host_timeout_pointer = nullptr;
+        std::int64_t timeout_nanoseconds = -1;
         if (timeout != 0) {
             if (!arena_.IsMapped(timeout, sizeof(GuestTimeval))) {
                 return -EFAULT;
             }
             GuestTimeval guest{};
             std::memcpy(&guest, arena_.Ptr(timeout), sizeof(guest));
+            // A malformed timeval must fail the way Linux fails it. Letting a
+            // negative field through would make the sum negative below, and a
+            // negative value means "wait forever" to SliceWait: a request that
+            // the kernel is supposed to reject would hang the guest instead.
+            if (guest.seconds < 0 || guest.microseconds < 0 ||
+                guest.microseconds >= 1000000) {
+                return -EINVAL;
+            }
             host_timeout.tv_sec = guest.seconds;
             host_timeout.tv_usec = guest.microseconds;
-            host_timeout_pointer = &host_timeout;
+            timeout_nanoseconds = static_cast<std::int64_t>(host_timeout.tv_sec) * 1000000000LL +
+                                  static_cast<std::int64_t>(host_timeout.tv_usec) * 1000LL;
         }
-        const int result = ::select(
-            count, sets[0] != 0 ? reinterpret_cast<fd_set*>(arena_.Ptr(sets[0])) : nullptr,
-            sets[1] != 0 ? reinterpret_cast<fd_set*>(arena_.Ptr(sets[1])) : nullptr,
-            sets[2] != 0 ? reinterpret_cast<fd_set*>(arena_.Ptr(sets[2])) : nullptr,
-            host_timeout_pointer);
-        return result < 0 ? -errno : result;
+        fd_set* read_set = sets[0] != 0 ? reinterpret_cast<fd_set*>(arena_.Ptr(sets[0])) : nullptr;
+        fd_set* write_set =
+            sets[1] != 0 ? reinterpret_cast<fd_set*>(arena_.Ptr(sets[1])) : nullptr;
+        fd_set* error_set =
+            sets[2] != 0 ? reinterpret_cast<fd_set*>(arena_.Ptr(sets[2])) : nullptr;
+        // `select` rewrites the sets in place: a slice that ends without an event
+        // leaves them empty, and the next slice would then wait on no descriptor at
+        // all while the caller still has time to go - a socket that became readable
+        // after the first slice would never be reported. Every slice therefore starts
+        // from the caller's sets; the guest memory holds the result of the slice that
+        // returned, which is all the caller can observe anyway.
+        fd_set saved[3]{};
+        fd_set* const guest_sets[3] = {read_set, write_set, error_set};
+        for (int i = 0; i < 3; ++i) {
+            if (guest_sets[i] != nullptr) {
+                std::memcpy(&saved[i], guest_sets[i], kSetBytes);
+            }
+        }
+        return SliceWait(CallingMachine(machine_), timeout_nanoseconds,
+                         [&](int slice_ms) -> std::int32_t {
+                             for (int i = 0; i < 3; ++i) {
+                                 if (guest_sets[i] != nullptr) {
+                                     std::memcpy(guest_sets[i], &saved[i], kSetBytes);
+                                 }
+                             }
+                             struct timeval slice_timeout {
+                                 static_cast<time_t>(slice_ms / 1000),
+                                     static_cast<suseconds_t>((slice_ms % 1000) * 1000)
+                             };
+                             const int ready =
+                                 ::select(count, read_set, write_set, error_set, &slice_timeout);
+                             return ready < 0 ? (errno == EINTR ? 0 : -errno) : ready;
+                         });
     }
 
     case kSysPselect6: {
@@ -3662,22 +4600,56 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             }
         }
         struct timespec host_timeout{};
-        struct timespec* host_timeout_pointer = nullptr;
+        std::int64_t timeout_nanoseconds = -1;
         if (timeout != 0) {
             if (!arena_.IsMapped(timeout, sizeof(GuestTimespec))) {
                 return -EFAULT;
             }
             GuestTimespec guest{};
             std::memcpy(&guest, arena_.Ptr(timeout), sizeof(guest));
+            // Same reason as `select`: fields out of range are EINVAL, not a
+            // negative sum that SliceWait reads as "wait forever".
+            if (guest.seconds < 0 || guest.nanoseconds < 0 ||
+                guest.nanoseconds >= 1000000000) {
+                return -EINVAL;
+            }
             host_timeout = ToHostTimespec(guest);
-            host_timeout_pointer = &host_timeout;
+            timeout_nanoseconds = static_cast<std::int64_t>(host_timeout.tv_sec) * 1000000000LL +
+                                  host_timeout.tv_nsec;
+            if (timeout_nanoseconds < 0) {
+                return -EINVAL;
+            }
         }
-        const int result = ::pselect(
-            count, sets[0] != 0 ? reinterpret_cast<fd_set*>(arena_.Ptr(sets[0])) : nullptr,
-            sets[1] != 0 ? reinterpret_cast<fd_set*>(arena_.Ptr(sets[1])) : nullptr,
-            sets[2] != 0 ? reinterpret_cast<fd_set*>(arena_.Ptr(sets[2])) : nullptr,
-            host_timeout_pointer, nullptr);
-        return result < 0 ? -errno : result;
+        fd_set* read_set = sets[0] != 0 ? reinterpret_cast<fd_set*>(arena_.Ptr(sets[0])) : nullptr;
+        fd_set* write_set =
+            sets[1] != 0 ? reinterpret_cast<fd_set*>(arena_.Ptr(sets[1])) : nullptr;
+        fd_set* error_set =
+            sets[2] != 0 ? reinterpret_cast<fd_set*>(arena_.Ptr(sets[2])) : nullptr;
+        // Same reason as `select`: each slice needs the caller's sets, not the empty
+        // remains of the previous 50 ms slice.
+        fd_set saved[3]{};
+        fd_set* const guest_sets[3] = {read_set, write_set, error_set};
+        for (int i = 0; i < 3; ++i) {
+            if (guest_sets[i] != nullptr) {
+                std::memcpy(&saved[i], guest_sets[i], kSetBytes);
+            }
+        }
+        return SliceWait(CallingMachine(machine_), timeout_nanoseconds,
+                         [&](int slice_ms) -> std::int32_t {
+                             for (int i = 0; i < 3; ++i) {
+                                 if (guest_sets[i] != nullptr) {
+                                     std::memcpy(guest_sets[i], &saved[i], kSetBytes);
+                                 }
+                             }
+                             struct timespec slice_timeout {
+                                 static_cast<time_t>(slice_ms / 1000),
+                                     static_cast<long>(slice_ms % 1000) * 1000000L
+                             };
+                             const int ready =
+                                 ::pselect(count, read_set, write_set, error_set, &slice_timeout,
+                                           nullptr);
+                             return ready < 0 ? (errno == EINTR ? 0 : -errno) : ready;
+                         });
     }
 
     case kSysGetrusage: {
@@ -3904,6 +4876,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
 
     case kSysTimerfdCreate: {
         const int fd = ::timerfd_create(static_cast<int>(args[0]), static_cast<int>(args[1]));
+        if (fd >= 0) {
+            TrackGuestFd(fd);
+        }
         return fd < 0 ? -errno : fd;
     }
 
@@ -4007,8 +4982,128 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         return static_cast<std::int32_t>(tid);
     }
 
+    case kSysVfork: {
+        // vfork shares the address space and the stack with the child and parks
+        // the parent until the child execs or exits, so the child is a cloned
+        // machine over the same arena: nothing has to be copied and the parent's
+        // registers are already the child's registers.
+        if (!thread_spawner_) {
+            return -ENOSYS;
+        }
+        A32Machine& caller = CallingMachine(machine_);
+        auto state = std::make_shared<VforkState>();
+        CloneStart start;
+        for (std::size_t index = 0; index < start.regs.size(); ++index) {
+            start.regs[index] = caller.Reg(index);
+        }
+        start.entry = caller.Reg(15);
+        start.sp = caller.Reg(13);
+        start.tls = caller.TlsBase();
+        start.thumb = caller.Thumb();
+        start.regs[0] = 0;
+        start.token = state;
+        const std::uint32_t tid = thread_spawner_(start);
+        if (tid == 0) {
+            return -EAGAIN;
+        }
+        {
+            std::unique_lock lock(state->mutex);
+            state->cv.wait(lock, [&state] { return state->finished; });
+        }
+        t_vfork_pid = tid;
+        t_vfork_status = state->status;
+        if (!g_vfork_logged.exchange(true)) {
+            ARMBAT_LOG_INFO("Armbat", "vfork: tid=%u status=0x%08x", tid,
+                                static_cast<unsigned>(state->status));
+        }
+        return static_cast<std::int32_t>(tid);
+    }
+
+    case kSysExecve: {
+        if (!t_vfork_child || t_vfork_state == nullptr) {
+            // exec() replaces the process image, and the container has exactly
+            // one image per guest. Only the system()/popen() child asks, and it
+            // always arrives through vfork.
+            last_unimplemented_ = number;
+            return -ENOSYS;
+        }
+        std::string path;
+        if (!ReadString(args[0], path)) {
+            return -EFAULT;
+        }
+        // The child's argv/envp are guest arrays of guest strings; the program
+        // they run is a device binary, so both have to exist as host strings.
+        const auto read_array = [this](std::uint32_t address, std::vector<std::string>& out) {
+            out.clear();
+            for (std::uint32_t index = 0; index < 256; ++index) {
+                const std::uint32_t slot_address = address + index * 4;
+                if (address == 0 || !arena_.IsMapped(slot_address, 4)) {
+                    break;
+                }
+                std::uint32_t slot = 0;
+                std::memcpy(&slot, arena_.Ptr(slot_address), sizeof(slot));
+                if (slot == 0) {
+                    break;
+                }
+                std::string item;
+                if (!ReadString(slot, item)) {
+                    break;
+                }
+                out.push_back(std::move(item));
+            }
+        };
+        std::vector<std::string> argv;
+        std::vector<std::string> envp;
+        read_array(args[1], argv);
+        read_array(args[2], envp);
+        if (argv.empty()) {
+            argv.push_back(path);
+        }
+        const std::int32_t status = RunHostProgram(ResolveGuestPath(path), argv, envp);
+        {
+            const std::lock_guard lock(t_vfork_state->mutex);
+            t_vfork_state->status = status;
+            t_vfork_state->finished = true;
+        }
+        t_vfork_state->cv.notify_all();
+        // In a real vfork the child would not exist any more: exec replaced it
+        // with the program that just ran. Stop this machine where it stands.
+        t_halt_requested = true;
+        return 0;
+    }
+
+    case kSysWait4: {
+        // The child is already done: vfork waited for it to exec, and exec ran
+        // the program to completion on the host. Hand the recorded status over
+        // once, the way a real wait4 reaps a child once.
+        const std::uint32_t pid = args[0];
+        if (t_vfork_pid == 0 || (pid != t_vfork_pid && pid != 0xFFFFFFFFu)) {
+            return -ECHILD;
+        }
+        const std::uint32_t child = t_vfork_pid;
+        const std::int32_t status = t_vfork_status;
+        t_vfork_pid = 0;
+        if (args[1] != 0 && arena_.IsMapped(args[1], sizeof(status))) {
+            std::memcpy(arena_.Ptr(args[1]), &status, sizeof(status));
+        }
+        return static_cast<std::int32_t>(child);
+    }
+
     case kSysExit:
     case kSysExitGroup: {
+        if (t_vfork_child && t_vfork_state != nullptr) {
+            // bionic's system() child only falls out of execve when the shell
+            // could not be started, and then calls _exit(127). That ends the
+            // child, not the process the parked parent is still running.
+            {
+                const std::lock_guard lock(t_vfork_state->mutex);
+                t_vfork_state->status = static_cast<std::int32_t>(args[0] & 0xFFu) << 8;
+                t_vfork_state->finished = true;
+            }
+            t_vfork_state->cv.notify_all();
+            t_halt_requested = true;
+            return 0;
+        }
         // The last thing a guest does is the only record of why it stopped, and
         // the frames above the exit call name the code that decided to.
         A32Machine& caller = CallingMachine(machine_);
@@ -4055,6 +5150,13 @@ thread_local std::uint32_t t_thread_clear_tid = 0;
 
 void GuestKernel::PrepareThread(std::uint32_t clear_tid) {
     t_thread_clear_tid = clear_tid;
+}
+
+void GuestKernel::AttachCloneToken(std::shared_ptr<void> token) {
+    // A plain clone() carries no token; a vfork child carries the state its
+    // parked parent is waiting on.
+    t_vfork_child = token != nullptr;
+    t_vfork_state = std::static_pointer_cast<VforkState>(token);
 }
 
 void GuestKernel::FinishThread() {

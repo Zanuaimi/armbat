@@ -17,6 +17,8 @@ add_library(armbat_core STATIC
     src/hle/guest_input.cpp
     src/hle/guest_sensors.cpp
     src/hle/guest_gles.cpp
+    src/hle/image_enhance.cpp
+    src/hle/smaa_tables.cpp
     src/kernel/guest_kernel.cpp
     src/kernel/read_window.cpp
     src/kernel/guest_signal.cpp
@@ -215,7 +217,11 @@ add_library(armbat_jni SHARED src/jni/armbat_jni.cpp src/jni/armbat_container.cp
 target_link_libraries(armbat_jni PRIVATE armbat_core log armbat_warnings)
 target_compile_options(armbat_jni PRIVATE
     -ffunction-sections -fdata-sections -fvisibility=hidden)
-target_link_options(armbat_jni PRIVATE -Wl,--gc-sections)
+# The F-Droid build and the developer build have to be byte identical. The
+# linker would otherwise embed a build-id derived from the link inputs, which
+# differ between the two build trees.
+set(ARMBAT_REPRODUCIBLE_LINK_OPTIONS -Wl,--build-id=none)
+target_link_options(armbat_jni PRIVATE -Wl,--gc-sections ${ARMBAT_REPRODUCIBLE_LINK_OPTIONS})
 if(ARMBAT_SELFTEST_IN_APK)
     target_link_libraries(armbat_jni PRIVATE armbat_selftest)
     target_compile_definitions(armbat_jni PRIVATE ARMBAT_SELFTEST_IN_APK=1)
@@ -225,6 +231,18 @@ endif()
 # loader has to find a file for the name. This is that file: empty on purpose.
 add_library(guestsdk SHARED src/jni/guestsdk.cpp)
 target_link_libraries(guestsdk PRIVATE armbat_warnings)
+target_link_options(guestsdk PRIVATE ${ARMBAT_REPRODUCIBLE_LINK_OPTIONS})
+
+# NVIDIA ports link libnvsi.so against the trust-zone wrapper their system image
+# ships. Without that file a device cannot load the archive's libraries at all,
+# and the linker stops at the dependency, so the container carries the entry
+# points and they report that the secure world is not there.
+add_library(tsec_wrapper SHARED src/runtime/tsec_wrapper.c)
+target_link_libraries(tsec_wrapper PRIVATE armbat_warnings)
+target_link_options(tsec_wrapper PRIVATE ${ARMBAT_REPRODUCIBLE_LINK_OPTIONS})
+# The build only runs the targets the JNI library pulls in, so the stub is
+# attached to it: a library nothing depends on is configured but never linked.
+add_dependencies(armbat_jni tsec_wrapper)
 
 # --- ARMv7 unwinder ----------------------------------------------------------
 # ARM EHABI needs a real `_Unwind_*` implementation for C++ exceptions. bionic
@@ -300,10 +318,15 @@ add_dependencies(armbat_core guest_props)
 
 # --- Guest bionic sysroot ----------------------------------------------------
 # The guest runs the real Android userland: the linker from the ARMv7 system
-# image plus the libc/libm/libdl family it loads. The files are pinned copies
-# from an official SDK image (see the sysroot repository); they are embedded so
-# the runtime does not depend on an asset pipeline or on the APK carrying them.
+# image plus the libc/libm/libdl family it loads. The files are extracted from
+# an official SDK image at build time; they are embedded so the runtime does not
+# depend on an asset pipeline or on the APK carrying them.
 set(_sysroot_dir "${PROJECT_SOURCE_DIR}/runtime/sysroot/armeabi-v7a")
+if(NOT EXISTS "${_sysroot_dir}/bin/linker")
+    message(FATAL_ERROR
+        "Guest sysroot is missing. Run runtime/sysroot/tools/fetch-sysroot.sh "
+        "(Windows: runtime/sysroot/tools/fetch-sysroot.ps1) before building.")
+endif()
 
 set(_sysroot_boot "${CMAKE_BINARY_DIR}/guest/armbat_boot")
 set(_crt_dir "${_tool_dir}/../sysroot/usr/lib/arm-linux-androideabi/21")
@@ -340,6 +363,10 @@ set(_sysroot_embeds
     "libdl:lib/libdl.so:sysroot_libdl:kLibdl"
     "libstdcxx:lib/libstdc++.so:sysroot_libstdcpp:kLibstdcpp"
     "libz:lib/libz.so:sysroot_libz:kLibz"
+    # AOSP C++ runtime and the utility library that older launchers list in
+    # DT_NEEDED; libcutils itself needs libc++, so the two travel together.
+    "libcxx:lib/libc++.so:sysroot_libcxx:kLibcxx"
+    "libcutils:lib/libcutils.so:sysroot_libcutils:kLibcutils"
 )
 
 set(_sysroot_header_list "")
@@ -360,15 +387,18 @@ armbat_embed_binary("${_sysroot_boot}" "${_boot_header}" guest_boot kBoot)
 add_custom_target(guest_sysroot DEPENDS ${_sysroot_header_list} "${_boot_header}")
 
 # --- Guest platform shims ----------------------------------------------------
-# A game links against libEGL, libGLESv2, libandroid, liblog, libOpenSLES and
+# A game links against libEGL, libGLESv2, libGLESv3, libandroid, liblog, libOpenSLES and
 # friends. The device's implementations cannot run here (they talk to real
 # drivers), so the container answers those APIs itself. The guest still has to
 # load a library with that name and resolve every imported symbol, so each shim
 # exports the platform's own API surface - taken from the NDK's API-24 stub
 # library - as trampolines that trap into the HLE registry by symbol name.
+# libtsec_wrapper is a vendor image, not part of AOSP: its surface is fixed in
+# the generator, because no NDK stub carries it.
 set(_shim_work "${CMAKE_BINARY_DIR}/shims")
 set(_shim_libraries
-    libEGL libGLESv1_CM libGLESv2 libandroid libjnigraphics liblog libOpenSLES libart libdvm)
+    libEGL libGLESv1_CM libGLESv2 libGLESv3 libandroid libjnigraphics liblog libOpenSLES libart
+    libdvm libtsec_wrapper)
 set(_shim_outputs "")
 # The generator reads the NDK stubs; a re-installed NDK has to rebuild the shims.
 set(_shim_stub_deps "")
@@ -395,12 +425,14 @@ set(_shim_embeds
     "libEGL:libegl:kEgl"
     "libGLESv1_CM:libglesv1:kGlesv1"
     "libGLESv2:libglesv2:kGlesv2"
+    "libGLESv3:libglesv3:kGlesv3"
     "libandroid:libandroid:kAndroid"
     "libjnigraphics:libjnigraphics:kJnigraphics"
     "liblog:liblog:kLog"
     "libOpenSLES:libopensles:kOpensles"
     "libart:libart:kArt"
     "libdvm:libdvm:kDvm"
+    "libtsec_wrapper:libtsec_wrapper:kTsec"
 )
 set(_shim_header_list "")
 foreach(_entry IN LISTS _shim_embeds)

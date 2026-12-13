@@ -1,6 +1,8 @@
 package dev.armbat
 
+import android.content.Intent
 import android.graphics.BitmapFactory
+import android.net.Uri
 import androidx.annotation.StringRes
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -49,6 +52,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -57,7 +61,10 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
@@ -66,11 +73,22 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 internal val HoloBlack = Color(0xFF000000)
 internal val HoloText = Color(0xFFF2F2F2)
@@ -198,7 +216,17 @@ fun SearchBar(
 
 @Composable
 internal fun AppIcon(app: ApkInfo, modifier: Modifier = Modifier) {
-    val icon = rememberApkIcon(app)
+    AppIcon(app.iconPath, app.label, modifier)
+}
+
+/**
+ * The same icon for a caller that only knows where the bitmap is, such as the
+ * activity that runs an archive in a process of its own: it never reads the
+ * library, so it has no [ApkInfo] to hand over.
+ */
+@Composable
+internal fun AppIcon(iconPath: String?, label: String, modifier: Modifier = Modifier) {
+    val icon = rememberApkIcon(iconPath)
     Box(modifier, contentAlignment = Alignment.Center) {
         if (icon != null) {
             Image(
@@ -209,7 +237,7 @@ internal fun AppIcon(app: ApkInfo, modifier: Modifier = Modifier) {
             )
         } else {
             Text(
-                app.label.take(1).uppercase(Locale.getDefault()),
+                label.take(1).uppercase(Locale.getDefault()),
                 color = HoloText,
                 fontSize = 22.sp,
                 fontWeight = FontWeight.Bold,
@@ -219,10 +247,13 @@ internal fun AppIcon(app: ApkInfo, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun rememberApkIcon(app: ApkInfo): ImageBitmap? {
-    val bitmap by produceState<ImageBitmap?>(null, app.iconPath) {
+fun rememberApkIcon(app: ApkInfo): ImageBitmap? = rememberApkIcon(app.iconPath)
+
+@Composable
+fun rememberApkIcon(iconPath: String?): ImageBitmap? {
+    val bitmap by produceState<ImageBitmap?>(null, iconPath) {
         value = withContext(Dispatchers.IO) {
-            app.iconPath
+            iconPath
                 ?.let { path -> runCatching { BitmapFactory.decodeFile(path) }.getOrNull() }
                 ?.asImageBitmap()
         }
@@ -236,12 +267,16 @@ private fun LauncherTile(
     app: ApkInfo,
     loading: Boolean,
     onLaunch: () -> Unit,
-    onDetails: () -> Unit,
+    onMenu: (Rect) -> Unit,
 ) {
+    // The menu opens next to the icon that was held, so the tile reports where
+    // it is in the window instead of the menu guessing from the grid.
+    var bounds by remember { mutableStateOf(Rect.Zero) }
     Column(
         Modifier
             .fillMaxSize()
-            .combinedClickable(onClick = onLaunch, onLongClick = onDetails),
+            .onGloballyPositioned { bounds = it.boundsInWindow() }
+            .combinedClickable(onClick = onLaunch, onLongClick = { onMenu(bounds) }),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
@@ -268,6 +303,105 @@ private fun LauncherTile(
     }
 }
 
+/** One row of the long-press menu. */
+private class MenuEntry(val label: String, val onClick: () -> Unit)
+
+/**
+ * The menu a held icon opens, in the shape the platform of the era had: a small
+ * dark panel with the application's name on top and one row per action.
+ *
+ * It is a popup of its own rather than a state of the grid, so the page keeps
+ * its scroll position underneath and a tap anywhere else closes the menu the
+ * way a context menu does.
+ */
+@Composable
+fun AppContextMenu(
+    app: ApkInfo,
+    anchor: Rect,
+    onInfo: () -> Unit,
+    onSettings: () -> Unit,
+    onShortcut: () -> Unit,
+    onDelete: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val entries = listOf(
+        MenuEntry(stringResource(R.string.menu_delete), onDelete),
+        MenuEntry(stringResource(R.string.menu_info), onInfo),
+        MenuEntry(stringResource(R.string.settings), onSettings),
+        MenuEntry(stringResource(R.string.menu_shortcut), onShortcut),
+    )
+    Popup(
+        popupPositionProvider = ContextMenuPosition(anchor),
+        onDismissRequest = onDismiss,
+        properties = PopupProperties(focusable = true),
+    ) {
+        Column(
+            Modifier
+                .width(232.dp)
+                .background(Color(0xFF232323))
+                .border(1.dp, Color(0xFF4A4A4A)),
+        ) {
+            Text(
+                app.label,
+                color = HoloDim,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth().padding(
+                    start = 14.dp,
+                    end = 14.dp,
+                    top = 10.dp,
+                    bottom = 6.dp,
+                ),
+            )
+            Box(Modifier.fillMaxWidth().height(1.dp).background(HoloRule))
+            for (entry in entries) {
+                Text(
+                    entry.label,
+                    color = HoloText,
+                    fontSize = 15.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            onDismiss()
+                            entry.onClick()
+                        }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Puts the panel under the icon that was held, left edges aligned, and flips it
+ * above a tile of the last row instead of letting it hang off the screen.
+ */
+private class ContextMenuPosition(private val anchor: Rect) : PopupPositionProvider {
+    override fun calculatePosition(
+        anchorBounds: IntRect,
+        windowSize: IntSize,
+        layoutDirection: LayoutDirection,
+        popupContentSize: IntSize,
+    ): IntOffset {
+        val gap = 6
+        val margin = 8
+        var y = anchor.bottom.roundToInt() + gap
+        if (y + popupContentSize.height > windowSize.height - margin) {
+            y = anchor.top.roundToInt() - popupContentSize.height - gap
+        }
+        val x = anchor.left.roundToInt().coerceIn(
+            margin,
+            (windowSize.width - popupContentSize.width - margin).coerceAtLeast(margin),
+        )
+        y = y.coerceIn(
+            margin,
+            (windowSize.height - popupContentSize.height - margin).coerceAtLeast(margin),
+        )
+        return IntOffset(x, y)
+    }
+}
+
 @Composable
 fun HomeScreen(
     apps: List<ApkInfo>,
@@ -278,7 +412,7 @@ fun HomeScreen(
     busy: Boolean,
     message: String,
     onLaunch: (ApkInfo) -> Unit,
-    onDetails: (ApkInfo) -> Unit,
+    onMenu: (ApkInfo, Rect) -> Unit,
     onAddApk: () -> Unit,
     onAddData: () -> Unit,
     onSettings: () -> Unit,
@@ -344,7 +478,7 @@ fun HomeScreen(
                                     app = app,
                                     loading = running == app.path,
                                     onLaunch = { onLaunch(app) },
-                                    onDetails = { onDetails(app) },
+                                    onMenu = { anchor -> onMenu(app, anchor) },
                                 )
                             }
                         }
@@ -365,7 +499,7 @@ fun HomeScreen(
                                                     app = app,
                                                     loading = running == app.path,
                                                     onLaunch = { onLaunch(app) },
-                                                    onDetails = { onDetails(app) },
+                                                    onMenu = { anchor -> onMenu(app, anchor) },
                                                 )
                                             }
                                         }
@@ -522,6 +656,22 @@ private fun InfoLine(label: String, value: String) {
     }
 }
 
+/** The archive's GL API for the info line (`GuestImage.detect`). */
+@Composable
+private fun glApiLabel(detection: GuestImage.Detection): String {
+    val label = stringResource(
+        when (detection.api) {
+            GuestImage.Api.UNKNOWN -> R.string.gl_api_unknown
+            GuestImage.Api.ES1 -> R.string.gl_api_es1
+            GuestImage.Api.ES2 -> R.string.gl_api_es2
+            GuestImage.Api.ES3 -> R.string.gl_api_es3
+            GuestImage.Api.MIXED -> R.string.gl_api_mixed
+        },
+    )
+    // The archive says what it was built for; only a run says what it does.
+    return if (detection.fromArchive) stringResource(R.string.gl_api_archive, label) else label
+}
+
 @Composable
 private fun HoloButton(
     label: String,
@@ -547,57 +697,48 @@ private fun HoloButton(
     }
 }
 
+/** The header both per-application screens share: the icon, the label, the id. */
+@Composable
+private fun PackageHeader(app: ApkInfo) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        AppIcon(app, Modifier.size(56.dp))
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                app.label,
+                color = HoloText,
+                fontSize = 19.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(3.dp))
+            Text(
+                "${app.packageName} · ${app.version}",
+                color = HoloDim,
+                fontSize = 11.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
 @Composable
 fun DetailsScreen(
     app: ApkInfo,
     launching: Boolean,
     launchError: String,
     onLaunch: () -> Unit,
-    onSilence: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val context = LocalContext.current
-    // The package's own screen choices, read once per archive and kept here so
-    // the summary follows a pick without a trip through the shell. Null means
-    // "follow the global setting", and the row then names that setting.
-    var resolution by remember(app.packageName) {
-        mutableStateOf(GuestScreen.resolutionOverride(context, app.packageName))
-    }
-    var refreshRate by remember(app.packageName) {
-        mutableStateOf(GuestScreen.refreshOverride(context, app.packageName))
-    }
-    var resolutionOpen by remember(app.packageName) { mutableStateOf(false) }
-    var refreshRateOpen by remember(app.packageName) { mutableStateOf(false) }
-    val globalResolution = GuestScreen.resolution(context, null)
-    val globalRefreshRate = GuestScreen.refreshRate(context, null)
-
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().background(HoloBlack)) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                AppIcon(app, Modifier.size(56.dp))
-                Spacer(Modifier.width(14.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        app.label,
-                        color = HoloText,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        "${app.packageName} · ${app.version}",
-                        color = HoloDim,
-                        fontSize = 11.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
+            PackageHeader(app)
             Box(Modifier.fillMaxWidth().height(1.dp).background(HoloBlue.copy(alpha = 0.7f)))
 
             Column(
@@ -608,57 +749,46 @@ fun DetailsScreen(
             ) {
                 InfoLine(stringResource(R.string.size), sizeLabel(app.sizeBytes))
                 InfoLine(stringResource(R.string.version), app.version.ifBlank { "" })
-                InfoLine("ARMv7", arm32Label(app))
-                InfoLine("ARM64", arm64Label(app))
+                InfoLine(stringResource(R.string.file), File(app.path).name)
+                InfoLine(stringResource(R.string.added), addedLabel(app.modifiedMs))
+                InfoLine("SDK", "${app.minSdk} / ${app.targetSdk}")
+                // What this archive draws with. A run's own record wins; without
+                // one the archive is read instead, so the answer is there before
+                // the first launch. Reading a library takes a moment, hence the
+                // off-thread answer and the placeholder.
+                val glApi by produceState<GuestImage.Detection?>(null, app.path, launching) {
+                    value = withContext(Dispatchers.IO) { GuestImage.detect(context, app) }
+                }
+                InfoLine("OpenGL ES", glApi?.let { glApiLabel(it) } ?: "…")
+                InfoLine("ARMv7", app.armV7.size.toString())
+                InfoLine("ARMv6", app.armV6.size.toString())
+                InfoLine("ARM64", app.arm64.size.toString())
                 SectionLabel(stringResource(R.string.libraries))
-                val libraries = app.arm32 + app.arm64
+                // The ABI is printed per library because an archive can carry
+                // both 32-bit directories; the platform runs only one of them.
+                val libraries = buildList {
+                    app.armV7.forEach { add(it to "v7a") }
+                    app.armV6.forEach { add(it to "v6") }
+                    app.arm64.forEach { add(it to "arm64") }
+                }
                 if (libraries.isEmpty()) {
                     Text(stringResource(R.string.none), color = HoloDim, fontSize = 13.sp)
                 } else {
-                    for (name in libraries) {
-                        Text(name, color = HoloText, fontSize = 12.sp, lineHeight = 18.sp)
+                    for ((name, abi) in libraries) {
+                        Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                            Text(
+                                name,
+                                color = HoloText,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(abi, color = HoloDim, fontSize = 11.sp)
+                        }
                     }
                 }
             }
             Box(Modifier.fillMaxWidth().height(1.dp).background(HoloRule))
-            // An engine that renders into its window draws what the window is
-            // worth, so the size belongs next to the archive that uses it. A
-            // package without a choice follows Settings.
-            SettingsRow(
-                title = stringResource(R.string.screen_size),
-                summary = if (resolution == null) {
-                    stringResource(R.string.display_inherit, resolutionLabel(globalResolution))
-                } else {
-                    resolutionLabel(resolution ?: globalResolution)
-                },
-                onClick = { resolutionOpen = true },
-            )
-            HoloDivider()
-            SettingsRow(
-                title = stringResource(R.string.refresh_rate),
-                summary = if (refreshRate == null) {
-                    stringResource(R.string.display_inherit, refreshLabel(globalRefreshRate))
-                } else {
-                    refreshLabel(refreshRate ?: globalRefreshRate)
-                },
-                onClick = { refreshRateOpen = true },
-            )
-            HoloDivider()
-            // The entries that keep this archive's own protection SDK out of the
-            // way are its data, so they are edited here and not for every app at
-            // once.
-            SettingsRow(
-                title = stringResource(R.string.silence),
-                summary = stringResource(
-                    when (Silence.state(app.packageName)) {
-                        Silence.State.DEFAULT -> R.string.silence_state_default
-                        Silence.State.EDITED -> R.string.silence_state_edited
-                        Silence.State.OFF -> R.string.silence_state_off
-                    },
-                ),
-                onClick = onSilence,
-            )
-
             if (launching || launchError.isNotEmpty()) {
                 Text(
                     if (launchError.isNotEmpty()) launchError else stringResource(R.string.launching),
@@ -679,6 +809,110 @@ fun DetailsScreen(
                     enabled = true,
                     modifier = Modifier.weight(1f),
                     onClick = onDelete,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * The choices that belong to one archive rather than to the whole container:
+ * the canvas it was made for, the rate it is paced at and the entries of its
+ * own protection SDK that are kept out of the way.
+ */
+@Composable
+fun PackageSettingsScreen(app: ApkInfo, onSilence: () -> Unit) {
+    val context = LocalContext.current
+    // The package's own screen choices, read once per archive and kept here so
+    // the summary follows a pick without a trip through the shell. Null means
+    // "follow the global setting", and the row then names that setting.
+    var resolution by remember(app.packageName) {
+        mutableStateOf(GuestScreen.resolutionOverride(context, app.packageName))
+    }
+    var refreshRate by remember(app.packageName) {
+        mutableStateOf(GuestScreen.refreshOverride(context, app.packageName))
+    }
+    var resolutionOpen by remember(app.packageName) { mutableStateOf(false) }
+    var refreshRateOpen by remember(app.packageName) { mutableStateOf(false) }
+    // The package's own network switch, read the same way.
+    var networkEnabled by remember(app.packageName) {
+        mutableStateOf(GuestNetwork.enabled(context, app.packageName))
+    }
+    var networkOpen by remember(app.packageName) { mutableStateOf(false) }
+    var frameworkShown by remember(app.packageName) {
+        mutableStateOf(GuestServicesFramework.shown(context, app.packageName))
+    }
+    var frameworkOpen by remember(app.packageName) { mutableStateOf(false) }
+    val globalResolution = GuestScreen.resolution(context, null)
+    val globalRefreshRate = GuestScreen.refreshRate(context, null)
+
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().background(HoloBlack)) {
+            PackageHeader(app)
+            Box(Modifier.fillMaxWidth().height(1.dp).background(HoloBlue.copy(alpha = 0.7f)))
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                SectionLabel(stringResource(R.string.section_display))
+                // An engine that renders into its window draws what the window
+                // is worth, so the size belongs next to the archive that uses
+                // it. A package without a choice follows Settings.
+                SettingsRow(
+                    title = stringResource(R.string.screen_size),
+                    summary = if (resolution == null) {
+                        stringResource(R.string.display_inherit, resolutionLabel(globalResolution))
+                    } else {
+                        resolutionLabel(resolution ?: globalResolution)
+                    },
+                    onClick = { resolutionOpen = true },
+                )
+                HoloDivider()
+                SettingsRow(
+                    title = stringResource(R.string.refresh_rate),
+                    summary = if (refreshRate == null) {
+                        stringResource(R.string.display_inherit, refreshLabel(globalRefreshRate))
+                    } else {
+                        refreshLabel(refreshRate ?: globalRefreshRate)
+                    },
+                    onClick = { refreshRateOpen = true },
+                )
+                SectionLabel(stringResource(R.string.section_app))
+                // The entries that keep this archive's own protection SDK out
+                // of the way are its data, so they are edited here and not for
+                // every app at once.
+                SettingsRow(
+                    title = stringResource(R.string.silence),
+                    summary = stringResource(
+                        when (Silence.state(app.packageName)) {
+                            Silence.State.DEFAULT -> R.string.silence_state_default
+                            Silence.State.EDITED -> R.string.silence_state_edited
+                            Silence.State.OFF -> R.string.silence_state_off
+                        },
+                    ),
+                    onClick = onSilence,
+                )
+                HoloDivider()
+                // An archive whose push client refuses to start without the
+                // framework can be shown the phone's copy; see GuestServicesFramework.
+                SettingsRow(
+                    title = stringResource(R.string.services_framework),
+                    summary = stringResource(
+                        if (frameworkShown) {
+                            R.string.services_framework_shown
+                        } else {
+                            R.string.services_framework_hidden
+                        },
+                    ),
+                    onClick = { frameworkOpen = true },
+                )
+                HoloDivider()
+                // The container answers the guest's own sockets, so one archive
+                // can be held offline while the device stays connected. A first
+                // run that needs its own downloader is the case this exists for.
+                SettingsRow(
+                    title = stringResource(R.string.network),
+                    summary = stringResource(
+                        if (networkEnabled) R.string.network_on else R.string.network_off,
+                    ),
+                    onClick = { networkOpen = true },
                 )
             }
         }
@@ -706,6 +940,40 @@ fun DetailsScreen(
                 onDismiss = { refreshRateOpen = false },
             )
         }
+
+        if (networkOpen) {
+            ChoiceDialog(
+                title = stringResource(R.string.network),
+                options = listOf(
+                    true to stringResource(R.string.network_on),
+                    false to stringResource(R.string.network_off),
+                ),
+                selected = networkEnabled,
+                onPick = {
+                    networkOpen = false
+                    networkEnabled = it
+                    GuestNetwork.setEnabled(context, app.packageName, it)
+                },
+                onDismiss = { networkOpen = false },
+            )
+        }
+
+        if (frameworkOpen) {
+            ChoiceDialog(
+                title = stringResource(R.string.services_framework),
+                options = listOf(
+                    false to stringResource(R.string.services_framework_hidden),
+                    true to stringResource(R.string.services_framework_shown),
+                ),
+                selected = frameworkShown,
+                onPick = {
+                    frameworkOpen = false
+                    frameworkShown = it
+                    GuestServicesFramework.setShown(context, app.packageName, it)
+                },
+                onDismiss = { frameworkOpen = false },
+            )
+        }
     }
 }
 
@@ -728,16 +996,20 @@ fun SettingsScreen(
     localeTag: String,
     logLevel: Int,
     widescreen: Boolean,
+    standalone: Boolean,
     resolution: GuestScreen.Resolution,
     refreshRate: Int,
+    imageMode: Int,
     channel: String,
     version: String,
     updateStatus: Updates.Status,
     onLocale: (String) -> Unit,
     onLogLevel: (Int) -> Unit,
     onWidescreen: (Boolean) -> Unit,
+    onStandalone: (Boolean) -> Unit,
     onResolution: (GuestScreen.Resolution) -> Unit,
     onRefreshRate: (Int) -> Unit,
+    onImageMode: (Int) -> Unit,
     onChannel: (String) -> Unit,
     onCheckUpdates: () -> Unit,
     onAbout: () -> Unit,
@@ -746,27 +1018,42 @@ fun SettingsScreen(
     var logLevelOpen by remember { mutableStateOf(false) }
     var resolutionOpen by remember { mutableStateOf(false) }
     var refreshRateOpen by remember { mutableStateOf(false) }
+    var imageModeOpen by remember { mutableStateOf(false) }
     var channelOpen by remember { mutableStateOf(false) }
 
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().background(HoloBlack)) {
             HoloHeader(stringResource(R.string.settings))
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                SectionLabel(stringResource(R.string.section_general))
                 SettingsRow(
                     title = stringResource(R.string.language),
                     summary = languageName(localeTag),
                     onClick = { languageOpen = true },
                 )
                 HoloDivider()
+                // The container decides where the archive's window lives
+                // before the guest world exists, so this belongs with the other
+                // container-wide choices and not with an entry.
+                ToggleRow(
+                    title = stringResource(R.string.own_window),
+                    summary = stringResource(
+                        if (standalone) R.string.own_window_on else R.string.own_window_off,
+                    ),
+                    checked = standalone,
+                    onToggle = { onStandalone(!standalone) },
+                )
+                HoloDivider()
                 // The log is the only diagnostic channel there is, so how much
-                // of it is kept belongs next to the language, not behind a
-                // developer property that needs adb.
+                // of it is kept is a general choice, not behind a developer
+                // property that needs adb.
                 SettingsRow(
                     title = stringResource(R.string.log_level),
                     summary = stringResource(logLevelLabel(logLevel)),
                     onClick = { logLevelOpen = true },
                 )
-                HoloDivider()
+
+                SectionLabel(stringResource(R.string.section_display))
                 ToggleRow(
                     title = stringResource(R.string.widescreen),
                     summary = stringResource(
@@ -791,9 +1078,19 @@ fun SettingsScreen(
                     onClick = { refreshRateOpen = true },
                 )
                 HoloDivider()
+                // The guest draws at its own size and the compositor stretches
+                // the result to the panel, so this is the last point where the
+                // detail that stretch costs can be kept, and the last one where
+                // an edge rasterised without multisampling can be smoothed.
+                SettingsRow(
+                    title = stringResource(R.string.image_effect),
+                    summary = imageModeLabel(imageMode),
+                    onClick = { imageModeOpen = true },
+                )
                 // Rows for the updater only exist where it can act: a debug
                 // package cannot replace the release one, see Updates.enabled.
                 if (Updates.enabled) {
+                    SectionLabel(stringResource(R.string.section_updates))
                     SettingsRow(
                         title = stringResource(R.string.update_channel),
                         summary = channelName(channel),
@@ -804,14 +1101,14 @@ fun SettingsScreen(
                     // the last check, so a tap that finds nothing new still
                     // says so.
                     SettingsRow(
-                        title = stringResource(R.string.updates),
+                        title = stringResource(R.string.update_check_now),
                         summary = updateSummary(channel, updateStatus),
                         onClick = onCheckUpdates,
                     )
-                    HoloDivider()
                 }
+                SectionLabel(stringResource(R.string.section_about))
                 SettingsRow(
-                    title = stringResource(R.string.about),
+                    title = stringResource(R.string.app_name),
                     summary = "${stringResource(R.string.version_label)} $version",
                     onClick = onAbout,
                 )
@@ -860,6 +1157,17 @@ fun SettingsScreen(
                     onRefreshRate(it)
                 },
                 onDismiss = { refreshRateOpen = false },
+            )
+        }
+
+        if (imageModeOpen) {
+            ImageModeDialog(
+                selected = imageMode,
+                onPick = {
+                    imageModeOpen = false
+                    onImageMode(it)
+                },
+                onDismiss = { imageModeOpen = false },
             )
         }
 
@@ -982,12 +1290,15 @@ private fun updateSummary(channel: String, status: Updates.Status): String {
 /** A settings entry: title, current value underneath, chevron to say it opens. */
 @Composable
 private fun SettingsRow(title: String, summary: String, onClick: () -> Unit) {
+    // A floor on the height, not a fixed one: a localized title or a longer
+    // summary wraps, and a row that cannot grow lets its text run into the next
+    // one instead.
     Row(
         Modifier
             .fillMaxWidth()
-            .height(68.dp)
+            .heightIn(min = 68.dp)
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
@@ -1014,9 +1325,9 @@ private fun ToggleRow(
     Row(
         Modifier
             .fillMaxWidth()
-            .height(68.dp)
+            .heightIn(min = 68.dp)
             .clickable(onClick = onToggle)
-            .padding(horizontal = 16.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
@@ -1128,6 +1439,8 @@ private fun resolutionLabel(resolution: GuestScreen.Resolution): String = when (
     GuestScreen.Resolution.AUTO -> stringResource(R.string.resolution_auto)
     GuestScreen.Resolution.P720 -> "1280 × 720"
     GuestScreen.Resolution.P1080 -> "1920 × 1080"
+    GuestScreen.Resolution.P1440 -> "2560 × 1440"
+    GuestScreen.Resolution.P2160 -> "3840 × 2160"
     GuestScreen.Resolution.NATIVE -> {
         val (short, long) = GuestScreen.panelSize(LocalContext.current)
         stringResource(R.string.resolution_native, long, short)
@@ -1142,6 +1455,34 @@ private fun refreshLabel(hz: Int): String =
     } else {
         "$hz Hz"
     }
+
+/** What the output effect does with the finished frame (see GuestImage). */
+@Composable
+private fun imageModeLabel(mode: Int): String = when (mode) {
+    GuestImage.MODE_SHARPEN -> stringResource(R.string.image_effect_sharpen)
+    GuestImage.MODE_SMAA -> stringResource(R.string.image_effect_smaa)
+    else -> stringResource(R.string.image_effect_off)
+}
+
+/** The effect applied to the finished frame, one for every archive. */
+@Composable
+private fun ImageModeDialog(
+    selected: Int,
+    onPick: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    ChoiceDialog(
+        title = stringResource(R.string.image_effect),
+        options = listOf(
+            GuestImage.MODE_OFF to imageModeLabel(GuestImage.MODE_OFF),
+            GuestImage.MODE_SHARPEN to imageModeLabel(GuestImage.MODE_SHARPEN),
+            GuestImage.MODE_SMAA to imageModeLabel(GuestImage.MODE_SMAA),
+        ),
+        selected = selected,
+        onPick = onPick,
+        onDismiss = onDismiss,
+    )
+}
 
 /** The sizes offered for every archive that has no entry of its own. */
 @Composable
@@ -1584,6 +1925,79 @@ fun MessageDialog(title: String, text: String?, onDismiss: () -> Unit) {
 }
 
 /**
+ * The same alert with a destructive answer and a way out: the platform never
+ * removes an application on the first tap, and neither does the container.
+ */
+@Composable
+fun ConfirmDialog(
+    title: String,
+    text: String?,
+    confirm: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.65f))
+            .scrim(),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            Modifier
+                .width(300.dp)
+                .background(Color(0xFF232323))
+                .border(1.dp, Color(0xFF4A4A4A)),
+        ) {
+            Text(
+                title,
+                color = HoloBlue,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 8.dp),
+            )
+            if (!text.isNullOrEmpty()) {
+                Text(
+                    text,
+                    color = Color(0xFFCCCCCC),
+                    fontSize = 15.sp,
+                    lineHeight = 21.sp,
+                    modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 16.dp),
+                )
+            }
+            HoloDivider()
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    stringResource(R.string.cancel),
+                    color = HoloDim,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp,
+                    modifier = Modifier
+                        .clickable(onClick = onDismiss)
+                        .padding(8.dp),
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    confirm,
+                    color = HoloRust,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp,
+                    modifier = Modifier
+                        .clickable(onClick = onConfirm)
+                        .padding(8.dp),
+                )
+            }
+        }
+    }
+}
+
+/**
  * The offer of a newer build: the same dark panel as every other alert, with the
  * version, the state of the download and two answers. The download starts only
  * after the user asks for it, because a nightly is tens of megabytes over a
@@ -1673,63 +2087,156 @@ fun UpdateDialog(
 
 @Composable
 fun AboutScreen(appCount: Int, version: String) {
+    val context = LocalContext.current
+    val openLink = { url: String ->
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }
+        Unit
+    }
     Column(Modifier.fillMaxSize().background(HoloBlack)) {
         HoloHeader(stringResource(R.string.about))
         Column(
             Modifier
                 .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 28.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
+                .verticalScroll(rememberScrollState()),
         ) {
-            Spacer(Modifier.height(34.dp))
-            AppMark()
-            Spacer(Modifier.height(18.dp))
-            Text("Armbat", color = HoloText, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(5.dp))
-            Text(
-                "${stringResource(R.string.version_label)} $version",
-                color = HoloDim,
-                fontSize = 13.sp,
-            )
-            Spacer(Modifier.height(3.dp))
-            Text(
-                pluralStringResource(R.plurals.app_count, appCount, appCount),
-                color = HoloDim,
-                fontSize = 13.sp,
-            )
-            Spacer(Modifier.height(30.dp))
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Spacer(Modifier.height(30.dp))
+                AppMark()
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    "Armbat",
+                    color = HoloText,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp,
+                )
+                Spacer(Modifier.height(5.dp))
+                Text(
+                    "${stringResource(R.string.version_label)} $version",
+                    color = HoloDim,
+                    fontSize = 13.sp,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    pluralStringResource(R.plurals.app_count, appCount, appCount),
+                    color = HoloDim,
+                    fontSize = 13.sp,
+                )
+                Spacer(Modifier.height(26.dp))
+                Text(
+                    stringResource(R.string.about_description),
+                    color = HoloDim,
+                    fontSize = 14.sp,
+                    lineHeight = 21.sp,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(14.dp))
+            }
+
+            SectionLabel(stringResource(R.string.section_links))
+            AboutLinkRow(stringResource(R.string.link_website), "armbat.arcueid.space") {
+                openLink("https://armbat.arcueid.space")
+            }
             HoloDivider()
-            Spacer(Modifier.height(22.dp))
-            Text(
-                stringResource(R.string.about_description),
-                color = HoloDim,
-                fontSize = 14.sp,
-                lineHeight = 21.sp,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(Modifier.height(30.dp))
+            AboutLinkRow(stringResource(R.string.link_github), "github.com/dima-xd/armbat") {
+                openLink("https://github.com/dima-xd/armbat")
+            }
+            HoloDivider()
+            AboutLinkRow(stringResource(R.string.link_discord), "discord.gg/dSpQ7XamWT") {
+                openLink("https://discord.gg/dSpQ7XamWT")
+            }
+
+            SectionLabel(stringResource(R.string.section_support))
+            AboutLinkRow(
+                title = stringResource(R.string.link_sponsor),
+                value = "abuchi.lol/support",
+                highlight = true,
+            ) {
+                openLink("https://abuchi.lol/support")
+            }
+
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Spacer(Modifier.height(24.dp))
+                HoloDivider()
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    stringResource(R.string.about_license),
+                    color = HoloDim.copy(alpha = 0.7f),
+                    fontSize = 11.sp,
+                    letterSpacing = 0.5.sp,
+                )
+                Spacer(Modifier.height(28.dp))
+            }
         }
     }
 }
 
+/**
+ * The real launcher mark: the vector foreground on its white adaptive-icon
+ * background, so the icon in the launcher and the one here are the same art.
+ */
 @Composable
 private fun AppMark() {
     Box(
         Modifier
-            .size(76.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(
-                Brush.linearGradient(
-                    colors = listOf(Color(0xFF5A6873), Color(0xFF1B2227)),
-                    start = Offset(0f, 0f),
-                    end = Offset(300f, 300f),
-                ),
-            )
-            .border(1.dp, Color(0xFF75828D), RoundedCornerShape(14.dp)),
+            .size(88.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .background(Color.White)
+            .border(1.dp, Color(0xFFB9B9C6), RoundedCornerShape(20.dp)),
         contentAlignment = Alignment.Center,
     ) {
-        Text("A", color = HoloText, fontSize = 38.sp, fontWeight = FontWeight.Bold)
+        Image(
+            painter = painterResource(R.drawable.ic_launcher_foreground_ny),
+            contentDescription = null,
+            modifier = Modifier.fillMaxSize(),
+        )
+    }
+}
+
+@Composable
+private fun AboutLinkRow(
+    title: String,
+    value: String,
+    highlight: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                title,
+                color = if (highlight) HoloBlue else HoloText,
+                fontSize = 15.sp,
+                fontWeight = if (highlight) FontWeight.Bold else FontWeight.Normal,
+            )
+            Spacer(Modifier.height(3.dp))
+            Text(
+                value,
+                color = HoloDim,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Chevron()
     }
 }
 
@@ -1754,7 +2261,7 @@ fun AppsScreen(
     apps: List<ApkInfo>,
     running: String?,
     onLaunch: (ApkInfo) -> Unit,
-    onDetails: (ApkInfo) -> Unit,
+    onMenu: (ApkInfo, Rect) -> Unit,
 ) {
     Column(Modifier.fillMaxSize().background(HoloBlack)) {
         HoloHeader(stringResource(R.string.apps))
@@ -1769,7 +2276,7 @@ fun AppsScreen(
                         app = app,
                         loading = running == app.path,
                         onLaunch = { onLaunch(app) },
-                        onDetails = { onDetails(app) },
+                        onMenu = { anchor -> onMenu(app, anchor) },
                     )
                 }
             }
@@ -1778,16 +2285,8 @@ fun AppsScreen(
 }
 
 @Composable
-private fun arm32Label(app: ApkInfo): String = when {
-    app.arm32.isNotEmpty() -> app.arm32.size.toString()
-    app.arm64.isNotEmpty() -> stringResource(R.string.arm32_none_arm64)
-    else -> stringResource(R.string.arm32_none_java)
-}
-
-@Composable
-private fun arm64Label(app: ApkInfo): String = when {
-    app.arm64.isNotEmpty() -> app.arm64.size.toString()
-    else -> stringResource(R.string.none)
+private fun addedLabel(milliseconds: Long): String = remember(milliseconds) {
+    SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(milliseconds))
 }
 
 @Composable

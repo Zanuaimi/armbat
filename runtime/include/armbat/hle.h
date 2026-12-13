@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace armbat {
@@ -99,7 +100,15 @@ public:
 
     // Anonymous guest memory of at least `size` bytes, 16-byte aligned. Pages are
     // mapped on demand, so this can be called before Prepare().
+    //
+    // The data area is a strip between the HLE pages and the guest heap, sized
+    // for strings and small array copies. A block it cannot hold -- a 4K screen
+    // read through GetIntArrayElements is 32 MiB -- comes from the guest's mmap
+    // window, which is wired here once the kernel exists. ReleaseData knows
+    // which allocator owns a block, so the caller does not have to.
     std::uint32_t AllocateData(std::uint32_t size);
+
+    void SetGuestMemory(GuestMemory* memory) { memory_ = memory; }
 
     GuestArena& Arena() { return arena_; }
 
@@ -146,6 +155,13 @@ public:
     // here.
     std::string CallSummary() const;
 
+    // One function's call count, or 0 when it never ran or was never
+    // registered. A watchdog that samples this for a group of related calls can
+    // tell "the guest is idle" from "the guest is drawing but stuck waiting for
+    // something that never arrived", which is the shape of every silent
+    // platform-capability failure.
+    std::uint32_t CallCount(const char* name) const;
+
 private:
     struct RecentCall;
     bool Dispatch(std::uint32_t svc, A32Machine& machine);
@@ -157,6 +173,9 @@ private:
     A32Machine& machine_;
     GuestArena& arena_;
     std::uint32_t stub_base_;
+    // Where blocks too large for the data area come from. Null until the
+    // container has built the kernel; such a block then answers null as before.
+    GuestMemory* memory_ = nullptr;
     std::uint32_t data_cursor_ = 0;
     std::vector<HleFunction> functions_;
     std::unordered_map<std::string, std::uint32_t> by_name_;
@@ -168,6 +187,9 @@ private:
     std::mutex data_mutex_;
     std::vector<DataBlock> data_free_;
     std::unordered_map<std::uint32_t, std::uint32_t> data_live_;
+    // Blocks that came from the mmap window instead of the data area, so
+    // ReleaseData can hand them back without a second range search.
+    std::unordered_set<std::uint32_t> data_mapped_;
     std::vector<std::string> names_;
     // Prepare() can be called again after more functions are added: the stub
     // page grows with the table, but the SVC handler is installed only once.
@@ -227,10 +249,21 @@ void SetGuestMemory(GuestMemory* memory);
 // The guest kernel owns the descriptors returned by AAsset_openFileDescriptor.
 void SetGuestKernel(GuestKernel* kernel);
 
+// The asset-table handle for the Java AssetManager behind a guest object handle,
+// converted once per handle; 0 if it cannot be converted. AAssetManager_fromJava
+// answers with it, and so does ANativeActivity.assetManager.
+std::uint32_t AdoptAssetManager(std::uint32_t object);
+
 void RegisterAndroidFunctions(HleRegistry& registry);
 
 // GLES 2.0 entry points, reached through eglGetProcAddress.
 void RegisterGlesFunctions(HleRegistry& registry);
+
+// Run by glLinkProgram after the guest's link, with the driver's `link`. When the
+// driver refused `program` over a uniform declared at two precisions, which the
+// drivers of an archive's era accepted, matches them and links again. Declared
+// here for tests/gles_precision_test.cpp.
+void MatchUniformPrecision(unsigned int program, void (*link)(unsigned int));
 
 // The sensor API (android/sensor.h). The host's own sensors are pumped on a
 // thread of the container's and copied into the queues the guest created, so the
@@ -286,6 +319,11 @@ bool LogAllowed(const char* category, unsigned limit);
 // Counts of the graphics calls that build a shader and issue a draw, as one
 // compact line: whether a program was ever created and a frame ever drawn.
 std::string GraphicsCallSummary();
+
+// The count of one platform call by name, 0 when it never ran. The watchdog
+// samples it to separate a guest that is idle from one that keeps drawing but
+// stopped getting resources.
+std::uint32_t GraphicCallCount(const char* name);
 
 // The registry a fault report reads: a guest that dies deep inside a library is
 // usually explained by the platform calls that led there, and those are only

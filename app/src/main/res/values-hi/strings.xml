@@ -5,12 +5,24 @@
     <string name="empty_hint">शुरू करने के लिए APK जोड़ें।</string>
 
     <string name="settings">सेटिंग्स</string>
+    <string name="section_general">सामान्य</string>
+    <string name="section_display">प्रदर्शन</string>
+    <string name="section_app">यह ऐप</string>
+    <string name="section_updates">अपडेट</string>
+    <string name="section_about">परिचय</string>
     <string name="language">भाषा</string>
     <string name="language_system">सिस्टम डिफ़ॉल्ट</string>
     <string name="apps">ऐप्स</string>
     <string name="about">परिचय</string>
     <string name="version_label">संस्करण</string>
     <string name="about_description">64-बिट Android पर 32-बिट ARM ऐप्स चलाता है।</string>
+    <string name="section_links">लिंक</string>
+    <string name="section_support">सहयोग</string>
+    <string name="link_website">वेबसाइट</string>
+    <string name="link_github">GitHub</string>
+    <string name="link_discord">Discord</string>
+    <string name="link_sponsor">प्रायोजित करें</string>
+    <string name="about_license">ओपन सोर्स · Apache-2.0</string>
     <string name="cancel">रद्द करें</string>
 
     <string name="launch">चलाएँ</string>
@@ -30,10 +42,10 @@
 
     <string name="size">आकार</string>
     <string name="version">संस्करण</string>
+    <string name="file">फ़ाइल</string>
+    <string name="added">जोड़ा गया</string>
     <string name="libraries">लाइब्रेरी</string>
     <string name="none">कोई नहीं</string>
-    <string name="arm32_none_arm64">कोई नहीं (केवल ARM64)</string>
-    <string name="arm32_none_java">कोई नहीं (केवल JAVA)</string>
 
     <string name="error_read_apk">APK पढ़ा नहीं जा सका</string>
     <string name="error_already_added">पहले से जोड़ा गया</string>
@@ -66,17 +78,34 @@
     <string name="log_level_debug">विस्तृत</string>
     <string name="log_level_trace">सब कुछ</string>
     <string name="widescreen">वाइडस्क्रीन</string>
-    <string name="widescreen_on">चालू — पूरी स्क्रीन भरता है</string>
-    <string name="widescreen_off">बंद — ऐप की मूल स्क्रीन रहती है</string>
+    <string name="widescreen_on">चालू - पूरी स्क्रीन भरता है</string>
+    <string name="widescreen_off">बंद - ऐप की मूल स्क्रीन रहती है</string>
+
+    <string name="own_window">अपनी विंडो</string>
+    <string name="own_window_on">चालू - ऐप अपने टास्क में चलता है; बंद करने पर लाइब्रेरी वापस आती है</string>
+    <string name="own_window_off">बंद - ऐप लॉन्चर के अंदर खुलते हैं</string>
+    <string name="error_app_running">एक ऐप पहले से चल रहा है। पहले उसे बंद करें।</string>
+    <string name="tap_to_close">बंद करने के लिए टैप करें</string>
 
     <string name="screen_size">स्क्रीन का आकार</string>
     <string name="refresh_rate">रिफ़्रेश दर</string>
-    <string name="resolution_auto">स्वतः — ऐप की अपनी स्क्रीन</string>
-    <string name="resolution_native">मूल — %1$d × %2$d</string>
-    <string name="refresh_auto">स्वतः — ऐप की दर (60 Hz)</string>
-    <string name="display_inherit">वैश्विक — %1$s</string>
+    <string name="resolution_auto">स्वतः - ऐप की अपनी स्क्रीन</string>
+    <string name="resolution_native">मूल - %1$d × %2$d</string>
+    <string name="refresh_auto">स्वतः - ऐप की दर (60 Hz)</string>
+    <string name="image_effect">पोस्ट-प्रोसेसिंग (ES 2.0+)</string>
+    <string name="image_effect_sharpen">शार्पन</string>
+    <string name="image_effect_off">बंद</string>
+    <string name="image_effect_smaa">SMAA</string>
+    <string name="gl_api_unknown">अज्ञात</string>
+    <string name="gl_api_es1">1.x</string>
+    <string name="gl_api_es2">2.0</string>
+    <string name="gl_api_es3">3.0 -> 2.0</string>
+    <string name="gl_api_mixed">1.x और 2.0</string>
+    <string name="gl_api_archive">%1$s (APK से)</string>
+    <string name="display_inherit">वैश्विक - %1$s</string>
 
     <string name="updates">अपडेट</string>
+    <string name="update_check_now">अपडेट जाँचें</string>
     <string name="update_channel">अपडेट चैनल</string>
     <string name="update_channel_release">रिलीज़</string>
     <string name="update_channel_nightly">Nightly</string>
@@ -117,4 +146,13 @@
     <string name="data_empty_zip">%1$s में खोलने के लिए कुछ नहीं है</string>
     <string name="data_failed">%1$s कॉपी नहीं हो सका</string>
     <string name="data_no_space">%1$s के लिए जगह नहीं है</string>
+
+    <!-- आइकन दबाकर रखने पर खुलने वाला मेन्यू। -->
+    <string name="menu_delete">डिवाइस से हटाएँ</string>
+    <string name="menu_info">जानकारी</string>
+    <string name="menu_shortcut">होम स्क्रीन पर जोड़ें</string>
+    <string name="delete_confirm_title">डिवाइस से हटाएँ?</string>
+    <string name="delete_confirm_detail">%1$s को लाइब्रेरी से हटा दिया जाएगा। इसका डेटा और सेव डिवाइस पर रहेंगे।</string>
+    <string name="shortcut_title">होम स्क्रीन शॉर्टकट</string>
+    <string name="shortcut_unsupported">सिस्टम लॉन्चर पिन किए गए शॉर्टकट का समर्थन नहीं करता।</string>
 </resources>

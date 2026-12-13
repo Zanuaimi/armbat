@@ -1,5 +1,6 @@
 #include <android/asset_manager.h>
 #include <android/asset_manager_jni.h>
+#include <android/configuration.h>
 #include <android/log.h>
 
 #include "armbat/log.h"
@@ -13,12 +14,16 @@
 #include <bit>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <tuple>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "armbat/a32_machine.h"
@@ -29,8 +34,10 @@
 #include "armbat/guest_kernel.h"
 #include "armbat/guest_memory.h"
 #include "armbat/guest_modules.h"
+#include "armbat/guest_properties.h"
 #include "armbat/handles.h"
 #include "armbat/hle.h"
+#include "armbat/image_enhance.h"
 #include "armbat/jni_bridge.h"
 #include "armbat/trace.h"
 
@@ -837,6 +844,83 @@ std::size_t FindBitmapLock(JNIEnv* env, jobject bitmap) {
     return g_bitmap_locks.size();
 }
 
+// The guest's AConfiguration handles, each backed by a host AConfiguration.
+// Every entry point holds the lock across its host call, so a delete on another
+// thread cannot free a configuration in use.
+ARMBAT_LOCKABLE(std::mutex, g_configuration_mutex);
+std::unordered_map<std::uint32_t, AConfiguration*> g_configurations;
+
+// Caller holds g_configuration_mutex. Null for a handle the table does not hold.
+AConfiguration* ConfigurationOf(std::uint32_t cell) {
+    const auto found = g_configurations.find(cell);
+    return found != g_configurations.end() ? found->second : nullptr;
+}
+
+// One argument of a forwarded call, read from its guest register. A guest
+// AConfiguration* is a handle and becomes the host configuration behind it. A
+// language or country code stays in guest memory and the host reads or writes
+// its two bytes in place. `known` drops to false for a handle the table does
+// not hold or a code that is not mapped.
+template <typename T>
+T ConfigurationArgument(HleCall& call, std::size_t index, bool& known) {
+    const std::uint32_t word = call.Arg(index);
+    if constexpr (std::is_same_v<T, AConfiguration*>) {
+        AConfiguration* const config = ConfigurationOf(word);
+        known = known && config != nullptr;
+        return config;
+    } else if constexpr (std::is_same_v<T, char*> || std::is_same_v<T, const char*>) {
+        const T code = reinterpret_cast<T>(call.Mapped(word, 2));
+        known = known && code != nullptr;
+        return code;
+    } else {
+        static_assert(std::is_same_v<T, std::int32_t>);
+        return static_cast<std::int32_t>(word);
+    }
+}
+
+// Calls the host's own function with the guest's arguments. An argument that
+// cannot be translated never reaches the host: the call answers zero, as a
+// fresh configuration reads.
+template <typename R, typename... A>
+void ForwardConfiguration(R (*function)(A...), HleCall& call) {
+    const std::lock_guard lock(g_configuration_mutex);
+    bool known = true;
+    const auto arguments = [&]<std::size_t... I>(std::index_sequence<I...>) {
+        return std::tuple<A...>{ConfigurationArgument<A>(call, I, known)...};
+    }(std::index_sequence_for<A...>{});
+    if constexpr (std::is_void_v<R>) {
+        if (known) {
+            std::apply(function, arguments);
+        }
+    } else {
+        call.Return(known ? static_cast<std::uint32_t>(std::apply(function, arguments)) : 0);
+    }
+}
+
+// The HLE handler for one host function.
+template <auto Function>
+void ConfigurationProxy(HleCall& call) {
+    ForwardConfiguration(Function, call);
+}
+
+// AConfiguration_diff cut to the bits API 24 reports, ACONFIGURATION_MCC
+// through ACONFIGURATION_SCREEN_ROUND. This host adds colour mode and
+// grammatical gender, which a guest of that level cannot name.
+std::int32_t GuestDiff(AConfiguration* first, AConfiguration* second) {
+    return AConfiguration_diff(first, second) & 0xffff;
+}
+
+// The API level the guest is told it runs on. A configuration the host fills
+// names this phone's level instead, contradicting ro.build.version.sdk.
+std::int32_t GuestSdkVersion() {
+    static const std::int32_t sdk = [] {
+        std::string value;
+        ResolveGuestProperty("ro.build.version.sdk", &value);
+        return static_cast<std::int32_t>(std::strtol(value.c_str(), nullptr, 10));
+    }();
+    return sdk;
+}
+
 }  // namespace
 
 void SetGuestHeap(GuestHeap* heap) { g_heap = heap; }
@@ -866,6 +950,30 @@ void DetachGuestLooperSource(std::uint32_t fd) {
     }
 }
 
+std::uint32_t AdoptAssetManager(std::uint32_t object) {
+    if (object != 0) {
+        const std::lock_guard table(g_asset_mutex);
+        for (std::size_t i = 0; i < g_managers.size(); ++i) {
+            if (g_managers[i].guest_object == object) {
+                return static_cast<std::uint32_t>(i) + 1;
+            }
+        }
+    }
+    JniBridge* const bridge = CurrentJniBridge();
+    JNIEnv* const env = bridge != nullptr ? bridge->HostEnvironment() : nullptr;
+    jobject const java_manager = bridge != nullptr ? bridge->ResolveGuestObject(object) : nullptr;
+    AAssetManager* const manager = env != nullptr && java_manager != nullptr
+                                       ? AAssetManager_fromJava(env, java_manager)
+                                       : nullptr;
+    if (manager == nullptr) {
+        Log("asset: AAssetManager_fromJava failed");
+        return 0;
+    }
+    const std::lock_guard table(g_asset_mutex);
+    g_managers.push_back(ManagerEntry{object, manager});
+    return static_cast<std::uint32_t>(g_managers.size());
+}
+
 void RegisterAndroidFunctions(HleRegistry& registry) {
     // ---- AAssetManager ----------------------------------------------------
     //
@@ -873,33 +981,8 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     // object is the platform's: it was built with the archive's APK as an asset
     // path. Converting it through the platform is what makes the rest of this
     // section the framework's behaviour instead of a copy of it.
-    registry.Add("AAssetManager_fromJava", [](HleCall& call) {
-        const std::uint32_t object = call.Arg(1);
-        if (object != 0) {
-            const std::lock_guard table(g_asset_mutex);
-            for (std::size_t i = 0; i < g_managers.size(); ++i) {
-                if (g_managers[i].guest_object == object) {
-                    call.Return(static_cast<std::uint32_t>(i) + 1);
-                    return;
-                }
-            }
-        }
-        JniBridge* const bridge = CurrentJniBridge();
-        JNIEnv* const env = bridge != nullptr ? bridge->HostEnvironment() : nullptr;
-        jobject const java_manager =
-            bridge != nullptr ? bridge->ResolveGuestObject(object) : nullptr;
-        AAssetManager* const manager = env != nullptr && java_manager != nullptr
-                                           ? AAssetManager_fromJava(env, java_manager)
-                                           : nullptr;
-        if (manager == nullptr) {
-            Log("asset: AAssetManager_fromJava failed");
-            call.Return(0);
-            return;
-        }
-        const std::lock_guard table(g_asset_mutex);
-        g_managers.push_back(ManagerEntry{object, manager});
-        call.Return(static_cast<std::uint32_t>(g_managers.size()));
-    });
+    registry.Add("AAssetManager_fromJava",
+                 [](HleCall& call) { call.Return(AdoptAssetManager(call.Arg(1))); });
     registry.Add("AAssetManager_open", [](HleCall& call) {
         std::string name;
         if (!call.ReadCString(call.Arg(1), name, 4096)) {
@@ -1298,17 +1381,115 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     });
 
     // ---- AConfiguration ---------------------------------------------------
+    // Each guest configuration is a host one, so the platform stores, compares
+    // and fills every field. The archive's AssetManager is configured for the
+    // guest's screen (ApkResources.kt): native code reads what its Java reads.
     registry.Add("AConfiguration_new", [&registry](HleCall& call) {
-        call.Return(registry.AllocateData(8));
+        AConfiguration* const config = AConfiguration_new();
+        const std::uint32_t cell = config != nullptr ? registry.AllocateData(8) : 0;
+        if (cell == 0) {
+            if (config != nullptr) {
+                AConfiguration_delete(config);
+            }
+            call.Return(0);
+            return;
+        }
+        const std::lock_guard lock(g_configuration_mutex);
+        g_configurations[cell] = config;
+        call.Return(cell);
     });
-    registry.Add("AConfiguration_delete", [](HleCall&) {});
-    registry.Add("AConfiguration_fromAssetManager", [](HleCall& call) { call.Return(0); });
-    for (const char* name : {"AConfiguration_getLanguage", "AConfiguration_getCountry"}) {
-        const bool language = std::strcmp(name, "AConfiguration_getLanguage") == 0;
-        registry.Add(name, [language](HleCall& call) {
-            const char* text = language ? "en" : "US";
-            call.CopyOut(call.Arg(1), text, 2);
-        });
+    registry.Add("AConfiguration_delete", [&registry](HleCall& call) {
+        AConfiguration* config = nullptr;
+        {
+            const std::lock_guard lock(g_configuration_mutex);
+            const auto found = g_configurations.find(call.Arg(0));
+            if (found == g_configurations.end()) {
+                return;
+            }
+            config = found->second;
+            g_configurations.erase(found);
+        }
+        AConfiguration_delete(config);
+        registry.ReleaseData(call.Arg(0));
+    });
+    registry.Add("AConfiguration_fromAssetManager", [](HleCall& call) {
+        AAssetManager* manager = nullptr;
+        {
+            const std::lock_guard table(g_asset_mutex);
+            manager = ManagerOf(call.Arg(1));
+        }
+        const std::lock_guard lock(g_configuration_mutex);
+        AConfiguration* const config = ConfigurationOf(call.Arg(0));
+        if (config == nullptr || manager == nullptr) {
+            return;
+        }
+        AConfiguration_fromAssetManager(config, manager);
+        AConfiguration_setSdkVersion(config, GuestSdkVersion());
+    });
+    registry.Add("AConfiguration_isBetterThan", [](HleCall& call) {
+        const std::lock_guard lock(g_configuration_mutex);
+        AConfiguration* const base = ConfigurationOf(call.Arg(0));
+        AConfiguration* const test = ConfigurationOf(call.Arg(1));
+        // A null request is legal: the platform then ranks by specificity alone.
+        AConfiguration* const requested = ConfigurationOf(call.Arg(2));
+        const bool known = base != nullptr && test != nullptr &&
+                           (requested != nullptr || call.Arg(2) == 0);
+        call.Return(known ? static_cast<std::uint32_t>(
+                                AConfiguration_isBetterThan(base, test, requested))
+                          : 0);
+    });
+    // Everything else is the host's own function behind the proxy.
+    static constexpr std::pair<const char*, void (*)(HleCall&)> kForwarded[] = {
+        {"AConfiguration_copy", ConfigurationProxy<AConfiguration_copy>},
+        {"AConfiguration_diff", ConfigurationProxy<GuestDiff>},
+        {"AConfiguration_match", ConfigurationProxy<AConfiguration_match>},
+        {"AConfiguration_getMcc", ConfigurationProxy<AConfiguration_getMcc>},
+        {"AConfiguration_setMcc", ConfigurationProxy<AConfiguration_setMcc>},
+        {"AConfiguration_getMnc", ConfigurationProxy<AConfiguration_getMnc>},
+        {"AConfiguration_setMnc", ConfigurationProxy<AConfiguration_setMnc>},
+        {"AConfiguration_getLanguage", ConfigurationProxy<AConfiguration_getLanguage>},
+        {"AConfiguration_setLanguage", ConfigurationProxy<AConfiguration_setLanguage>},
+        {"AConfiguration_getCountry", ConfigurationProxy<AConfiguration_getCountry>},
+        {"AConfiguration_setCountry", ConfigurationProxy<AConfiguration_setCountry>},
+        {"AConfiguration_getOrientation", ConfigurationProxy<AConfiguration_getOrientation>},
+        {"AConfiguration_setOrientation", ConfigurationProxy<AConfiguration_setOrientation>},
+        {"AConfiguration_getTouchscreen", ConfigurationProxy<AConfiguration_getTouchscreen>},
+        {"AConfiguration_setTouchscreen", ConfigurationProxy<AConfiguration_setTouchscreen>},
+        {"AConfiguration_getDensity", ConfigurationProxy<AConfiguration_getDensity>},
+        {"AConfiguration_setDensity", ConfigurationProxy<AConfiguration_setDensity>},
+        {"AConfiguration_getKeyboard", ConfigurationProxy<AConfiguration_getKeyboard>},
+        {"AConfiguration_setKeyboard", ConfigurationProxy<AConfiguration_setKeyboard>},
+        {"AConfiguration_getNavigation", ConfigurationProxy<AConfiguration_getNavigation>},
+        {"AConfiguration_setNavigation", ConfigurationProxy<AConfiguration_setNavigation>},
+        {"AConfiguration_getKeysHidden", ConfigurationProxy<AConfiguration_getKeysHidden>},
+        {"AConfiguration_setKeysHidden", ConfigurationProxy<AConfiguration_setKeysHidden>},
+        {"AConfiguration_getNavHidden", ConfigurationProxy<AConfiguration_getNavHidden>},
+        {"AConfiguration_setNavHidden", ConfigurationProxy<AConfiguration_setNavHidden>},
+        {"AConfiguration_getSdkVersion", ConfigurationProxy<AConfiguration_getSdkVersion>},
+        {"AConfiguration_setSdkVersion", ConfigurationProxy<AConfiguration_setSdkVersion>},
+        {"AConfiguration_getScreenSize", ConfigurationProxy<AConfiguration_getScreenSize>},
+        {"AConfiguration_setScreenSize", ConfigurationProxy<AConfiguration_setScreenSize>},
+        {"AConfiguration_getScreenLong", ConfigurationProxy<AConfiguration_getScreenLong>},
+        {"AConfiguration_setScreenLong", ConfigurationProxy<AConfiguration_setScreenLong>},
+        {"AConfiguration_getUiModeType", ConfigurationProxy<AConfiguration_getUiModeType>},
+        {"AConfiguration_setUiModeType", ConfigurationProxy<AConfiguration_setUiModeType>},
+        {"AConfiguration_getUiModeNight", ConfigurationProxy<AConfiguration_getUiModeNight>},
+        {"AConfiguration_setUiModeNight", ConfigurationProxy<AConfiguration_setUiModeNight>},
+        {"AConfiguration_getScreenWidthDp", ConfigurationProxy<AConfiguration_getScreenWidthDp>},
+        {"AConfiguration_setScreenWidthDp", ConfigurationProxy<AConfiguration_setScreenWidthDp>},
+        {"AConfiguration_getScreenHeightDp", ConfigurationProxy<AConfiguration_getScreenHeightDp>},
+        {"AConfiguration_setScreenHeightDp", ConfigurationProxy<AConfiguration_setScreenHeightDp>},
+        {"AConfiguration_getSmallestScreenWidthDp",
+         ConfigurationProxy<AConfiguration_getSmallestScreenWidthDp>},
+        {"AConfiguration_setSmallestScreenWidthDp",
+         ConfigurationProxy<AConfiguration_setSmallestScreenWidthDp>},
+        {"AConfiguration_getLayoutDirection",
+         ConfigurationProxy<AConfiguration_getLayoutDirection>},
+        {"AConfiguration_setLayoutDirection",
+         ConfigurationProxy<AConfiguration_setLayoutDirection>},
+    };
+    for (const auto& [name, function] : kForwarded) {
+        registry.Add(name, function);
     }
 
     // ---- window and activity ---------------------------------------------
@@ -1842,9 +2023,19 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         // The container forwards GLES 2.0 only: ask for a 2.0 context even when
         // the guest would prefer a newer one, so the driver never hands back a
         // context whose ES3 entry points we cannot serve.
+        // The version that is actually requested is remembered too: an ES 1.x
+        // context has no shaders and no framebuffer objects, and the pixel pass
+        // must never touch it (its ES 2.0 entry points are empty slots and the
+        // call jumps through null).
+        int client_version = 1;
         for (std::size_t i = 0; i + 1 < attribs.size(); i += 2) {
-            if (attribs[i] == 0x3098 /* EGL_CONTEXT_CLIENT_VERSION */ && attribs[i + 1] > 2) {
-                attribs[i + 1] = 2;
+            if (attribs[i] == 0x3098 /* EGL_CONTEXT_CLIENT_VERSION */) {
+                if (attribs[i + 1] > 2) {
+                    attribs[i + 1] = 2;
+                }
+                if (attribs[i + 1] > client_version) {
+                    client_version = attribs[i + 1];
+                }
             }
         }
         std::string attrib_text;
@@ -1857,6 +2048,9 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
                                        LookupHostHandle(call.Arg(2)), attribs.data())
                             : nullptr;
         const std::uint32_t handle = RegisterHostHandle(context);
+        if (context != nullptr) {
+            image::ContextCreated(context, client_version);
+        }
         Log("eglCreateContext(display=" + std::to_string(call.Arg(0)) + " config=" +
             std::to_string(call.Arg(1)) + " share=" + std::to_string(call.Arg(2)) +
             ") -> " + std::to_string(handle) + " attribs:" + attrib_text);
@@ -1869,12 +2063,17 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         // The third argument is the guest's ANativeWindow handle, not the host
         // window pointer: the container registered that pointer when the
         // framework created the surface.
+        void* display = LookupHostHandle(call.Arg(0));
+        void* config = LookupHostHandle(call.Arg(1));
         void* surface = function != nullptr
-                            ? function(LookupHostHandle(call.Arg(0)),
-                                       LookupHostHandle(call.Arg(1)),
-                                       LookupHostHandle(call.Arg(2)), attribs.data())
+                            ? function(display, config, LookupHostHandle(call.Arg(2)),
+                                       attribs.data())
                             : nullptr;
         const std::uint32_t handle = RegisterHostHandle(surface);
+        // The offscreen frame the container may interpose takes the depth and
+        // stencil this configuration promises, so it is told before the guest
+        // can draw into the surface.
+        image::SurfaceCreated(display, config, surface);
         Log("eglCreateWindowSurface(display=" + std::to_string(call.Arg(0)) + " config=" +
             std::to_string(call.Arg(1)) + " window=" + std::to_string(call.Arg(2)) + ") -> " +
             std::to_string(handle));
@@ -1893,12 +2092,21 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     registry.Add("eglMakeCurrent", [](HleCall& call) {
         using Function = int (*)(void*, void*, void*, void*);
         const auto function = reinterpret_cast<Function>(EglSymbol("eglMakeCurrent"));
-        const int result = function != nullptr
-                               ? function(LookupHostHandle(call.Arg(0)),
-                                          LookupHostHandle(call.Arg(1)),
-                                          LookupHostHandle(call.Arg(2)),
-                                          LookupHostHandle(call.Arg(3)))
-                               : 0;
+        void* display = LookupHostHandle(call.Arg(0));
+        // eglMakeCurrent(display, draw, read, context).
+        void* draw = LookupHostHandle(call.Arg(1));
+        void* context = LookupHostHandle(call.Arg(3));
+        const int result =
+            function != nullptr ? function(display, draw, LookupHostHandle(call.Arg(2)), context)
+                                : 0;
+        if (result != 0) {
+            // The offscreen frame only stands in for a surface that is really
+            // being drawn and presented; anything else (a pbuffer, no surface)
+            // stays the guest's own business. The context decides whether the
+            // pass may touch GL at all.
+            image::CurrentSurface(draw);
+            image::CurrentContext(context);
+        }
         Log("eglMakeCurrent(display=" + std::to_string(call.Arg(0)) + " draw=" +
             std::to_string(call.Arg(1)) + " read=" + std::to_string(call.Arg(2)) + " context=" +
             std::to_string(call.Arg(3)) + ") -> " + std::to_string(result));
@@ -1907,10 +2115,12 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     registry.Add("eglSwapBuffers", [](HleCall& call) {
         using Function = int (*)(void*, void*);
         const auto function = reinterpret_cast<Function>(EglSymbol("eglSwapBuffers"));
-        const int result = function != nullptr
-                               ? function(LookupHostHandle(call.Arg(0)),
-                                          LookupHostHandle(call.Arg(1)))
-                               : 0;
+        void* display = LookupHostHandle(call.Arg(0));
+        void* surface = LookupHostHandle(call.Arg(1));
+        // The frame is finished: what the guest drew into the offscreen target
+        // is sharpened into the real backbuffer now, before it is handed over.
+        image::Present(display, surface);
+        const int result = function != nullptr ? function(display, surface) : 0;
         call.Return(static_cast<std::uint32_t>(result));
     });
     registry.Add("eglSwapInterval", [](HleCall& call) {
@@ -1925,19 +2135,22 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     registry.Add("eglDestroyContext", [](HleCall& call) {
         using Function = int (*)(void*, void*);
         const auto function = reinterpret_cast<Function>(EglSymbol("eglDestroyContext"));
-        const int result = function != nullptr
-                               ? function(LookupHostHandle(call.Arg(0)),
-                                          LookupHostHandle(call.Arg(1)))
-                               : 0;
+        void* context = LookupHostHandle(call.Arg(1));
+        const int result =
+            function != nullptr ? function(LookupHostHandle(call.Arg(0)), context) : 0;
+        if (result != 0) {
+            // The offscreen frame and the pass lived in that context.
+            image::ContextDestroyed(context);
+        }
         call.Return(static_cast<std::uint32_t>(result));
     });
     registry.Add("eglDestroySurface", [](HleCall& call) {
         using Function = int (*)(void*, void*);
         const auto function = reinterpret_cast<Function>(EglSymbol("eglDestroySurface"));
-        const int result = function != nullptr
-                               ? function(LookupHostHandle(call.Arg(0)),
-                                          LookupHostHandle(call.Arg(1)))
-                               : 0;
+        void* surface = LookupHostHandle(call.Arg(1));
+        const int result =
+            function != nullptr ? function(LookupHostHandle(call.Arg(0)), surface) : 0;
+        image::SurfaceDestroyed(surface);
         call.Return(static_cast<std::uint32_t>(result));
     });
     registry.Add("eglTerminate", [](HleCall& call) {
@@ -1945,6 +2158,9 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
         const auto function = reinterpret_cast<Function>(EglSymbol("eglTerminate"));
         const int result =
             function != nullptr ? function(LookupHostHandle(call.Arg(0))) : 0;
+        if (result != 0) {
+            image::Forget();
+        }
         call.Return(static_cast<std::uint32_t>(result));
     });
     registry.Add("eglGetError", [](HleCall& call) {
@@ -1955,6 +2171,25 @@ void RegisterAndroidFunctions(HleRegistry& registry) {
     registry.Add("eglQuerySurface", [](HleCall& call) {
         using Function = int (*)(void*, void*, int, int*);
         const auto function = reinterpret_cast<Function>(EglSymbol("eglQuerySurface"));
+        int value = 0;
+        const int result = function != nullptr
+                               ? function(LookupHostHandle(call.Arg(0)),
+                                          LookupHostHandle(call.Arg(1)),
+                                          static_cast<int>(call.Arg(2)), &value)
+                               : 0;
+        if (call.Arg(3) != 0) {
+            call.CopyOut(call.Arg(3), &value, sizeof(value));
+        }
+        call.Return(static_cast<std::uint32_t>(result));
+    });
+    // An engine asks for the context version right after making it current and
+    // decides from the answer whether its shader path can run at all. A missing
+    // handler answers EGL_FALSE and writes nothing, the engine tears the surface
+    // down and carries on with a renderer that was never activated -- the next
+    // createSprite() then returns null and the caller stores into it.
+    registry.Add("eglQueryContext", [](HleCall& call) {
+        using Function = int (*)(void*, void*, int, int*);
+        const auto function = reinterpret_cast<Function>(EglSymbol("eglQueryContext"));
         int value = 0;
         const int result = function != nullptr
                                ? function(LookupHostHandle(call.Arg(0)),

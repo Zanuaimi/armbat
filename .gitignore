@@ -2,6 +2,8 @@ build/
 .cxx/
 .gradle/
 local.properties
+# A developer who points CCACHE_DIR at the tree keeps it out of git.
+.ccache/
 # Signing keys never belong in the repository: CI injects them via secrets.
 *.jks
 *.keystore
@@ -9,7 +11,9 @@ local.properties
 .idea/
 .kotlin/
 
-/docs/
+/docs/*
+# F-Droid metadata draft belongs to the repository.
+!/docs/fdroiddata-dev.armbat.yml
 
 
 # Guest bionic sysroot source artifacts (see runtime/sysroot)
