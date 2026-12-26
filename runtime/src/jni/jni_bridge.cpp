@@ -3088,7 +3088,7 @@ struct JniBridge::Impl {
         // copying form, which the specification allows as long as isCopy says
         // so; the block goes back into the array on release.
         add(JNI_IDX(GetPrimitiveArrayCritical), [this](HleCall& call) {
-            switch (ArrayKindOf(HostEnv(), Resolve(call.Arg(1)))) {
+            switch (CriticalArrayKind(call.Arg(1))) {
                 case ArrayKind::kBoolean: ArrayElements<jboolean>(call, /*critical=*/true); return;
                 case ArrayKind::kByte: ArrayElements<jbyte>(call, /*critical=*/true); return;
                 case ArrayKind::kChar: ArrayElements<jchar>(call, /*critical=*/true); return;
@@ -3102,7 +3102,7 @@ struct JniBridge::Impl {
             call.Return(0);
         });
         add(JNI_IDX(ReleasePrimitiveArrayCritical), [this](HleCall& call) {
-            switch (ArrayKindOf(HostEnv(), Resolve(call.Arg(1)))) {
+            switch (CriticalArrayKind(call.Arg(1))) {
                 case ArrayKind::kBoolean: ReleaseArrayElements<jboolean>(call, /*critical=*/true); return;
                 case ArrayKind::kByte: ReleaseArrayElements<jbyte>(call, /*critical=*/true); return;
                 case ArrayKind::kChar: ReleaseArrayElements<jchar>(call, /*critical=*/true); return;
@@ -3531,6 +3531,36 @@ struct JniBridge::Impl {
         kNone
     };
 
+    static ArrayKind PrimitiveKind(char descriptor) {
+        switch (descriptor) {
+            case 'Z': return ArrayKind::kBoolean;
+            case 'B': return ArrayKind::kByte;
+            case 'C': return ArrayKind::kChar;
+            case 'S': return ArrayKind::kShort;
+            case 'I': return ArrayKind::kInt;
+            case 'J': return ArrayKind::kLong;
+            case 'F': return ArrayKind::kFloat;
+            case 'D': return ArrayKind::kDouble;
+            default: return ArrayKind::kNone;
+        }
+    }
+
+    ArrayKind CriticalArrayKind(std::uint32_t handle) {
+        // Primitive array arguments already carry their JNI descriptor.
+        // Avoid calling Class.getName twice per buffer on the mixer thread.
+        {
+            const std::lock_guard lock(refs_mutex);
+            std::uint32_t index = 0;
+            if (IndexLocked(handle, &index)) {
+                const auto kind = PrimitiveKind(refs[index - 1].mirror_kind);
+                if (kind != ArrayKind::kNone) {
+                    return kind;
+                }
+            }
+        }
+        return ArrayKindOf(HostEnv(), Resolve(handle));
+    }
+
     // The element type of a primitive array. A critical section may not call
     // back into the framework, and the guest may hand back any array, so the type
     // is read from the array's own class name ("[I", "[F", ...). Resolving the
@@ -3575,16 +3605,9 @@ struct JniBridge::Impl {
             return ArrayKind::kNone;
         }
         if (name.size() == 2 && name[0] == '[') {
-            switch (name[1]) {
-                case 'Z': return ArrayKind::kBoolean;
-                case 'B': return ArrayKind::kByte;
-                case 'C': return ArrayKind::kChar;
-                case 'S': return ArrayKind::kShort;
-                case 'I': return ArrayKind::kInt;
-                case 'J': return ArrayKind::kLong;
-                case 'F': return ArrayKind::kFloat;
-                case 'D': return ArrayKind::kDouble;
-                default: break;
+            const auto kind = PrimitiveKind(name[1]);
+            if (kind != ArrayKind::kNone) {
+                return kind;
             }
         }
         if (LogAllowed("jni-array-kind", 4)) {
