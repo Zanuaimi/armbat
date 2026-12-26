@@ -25,8 +25,10 @@
 //     two tables, and a neighbourhood blend. It smooths geometry the guest
 //     rasterised without multisampling, which sharpening cannot do anything
 //     about. Three passes, six extra taps at worst.
+//   * Xbrz runs xBRZ freescale's corner blend (Hyllian MIT; xBRZ GPL-3.0 with
+//     the MAME exception) in one pass at the guest's resolution, adding no pixels.
 //
-// Both effects see the finished frame and nothing else, so they work for any
+// All these effects see the finished frame and nothing else, so they work for any
 // engine, including the ones that never bind framebuffer zero themselves.
 //
 // Every call comes from the thread that owns the context, which is the thread
@@ -38,6 +40,7 @@ enum class Mode : int {
     Off = 0,
     Sharpen = 1,
     Smaa = 2,
+    Xbrz = 3,
 };
 
 // The initial mode. Runtime changes go through SetMode and apply at the next frame.
@@ -90,6 +93,10 @@ void Present(void* display, void* surface);
 // never saw it created; a 1.x context is refused, since its 2.0 entry points are
 // empty dispatch slots.
 void PresentNow();
+
+// A GLSurfaceView has just made its new context current. EGL can hand out the
+// address of one that is gone, and what was built there went with it.
+void JavaContextCreated();
 
 // The context is gone. The objects went with it, so forget them silently.
 void Forget();

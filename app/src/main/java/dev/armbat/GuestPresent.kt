@@ -42,6 +42,9 @@ object GuestPresent {
     /** The native half; called once per presentation, never on its own. */
     private external fun nativePresent()
 
+    /** Tells the native half that the current context is a new one. */
+    private external fun nativeContextCreated()
+
     /**
      * `EGL10.eglSwapBuffers` and `EGL11.eglSwapBuffers`, as a static call.
      *
@@ -78,6 +81,8 @@ object GuestPresent {
      */
     @JvmStatic
     fun setRenderer(view: GLSurfaceView, renderer: GLSurfaceView.Renderer) {
+        // Keep the archive's EGL objects alive while another activity covers it.
+        view.setPreserveEGLContextOnPause(true)
         // A second call with the same renderer must not wrap what is already a
         // wrapper: the frame would be sharpened twice.
         if (renderer is Presenting) {
@@ -93,6 +98,7 @@ object GuestPresent {
     ) : GLSurfaceView.Renderer {
 
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+            nativeContextCreated()
             target.onSurfaceCreated(gl, config)
         }
 
