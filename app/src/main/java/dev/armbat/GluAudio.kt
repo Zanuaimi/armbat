@@ -43,13 +43,7 @@ internal object GluAudio {
 
             // The constructor fixes capacity. Prepare the replacement before
             // publishing it so a short write leaves the guest's track intact.
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(original.audioAttributes)
-                .setAudioFormat(original.format)
-                .setSessionId(original.audioSessionId)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes(buffer.size * 2)
-                .build()
+            val track = GluTrack(original, buffer.size)
             pending = track
             check(track.bufferSizeInFrames >= period * 2) { "capacity" }
             val threshold = track.setStartThresholdInFrames(period)
@@ -93,6 +87,57 @@ internal object GluAudio {
         }
     }
 
+    // Glu writes one stereo PCM16 period from its listener. Its mixer already
+    // clamps overlapping effects, so soften sharp edges before submission.
+    // Keep the original bytes intact for the guest and the refill counters.
+    private class GluTrack(original: AudioTrack, bytes: Int) : AudioTrack(
+        original.audioAttributes, original.format, bytes * 2,
+        AudioTrack.MODE_STREAM, original.audioSessionId
+    ) {
+        private val output = ByteArray(bytes)
+        var softened = 0L
+            private set
+
+        private fun sample(data: ByteArray, i: Int) =
+            (data[i].toInt() and 255) or (data[i + 1].toInt() shl 8)
+
+        @Synchronized
+        override fun write(data: ByteArray, offset: Int, size: Int): Int {
+            if (offset != 0 || size != output.size || size > data.size)
+                return super.write(data, offset, size)
+
+            var changed = 0
+            var i = 0
+            while (i < size) {
+                val value = sample(data, i)
+                var result = value
+                // Round the edges of saturated peaks with a 1:2:1 filter.
+                // Step by a whole frame to keep left and right independent.
+                if (i >= FRAME_BYTES && i + FRAME_BYTES < size) {
+                    val prev = sample(data, i - FRAME_BYTES)
+                    val next = sample(data, i + FRAME_BYTES)
+                    if (saturated(prev) || saturated(value) || saturated(next))
+                        result = (prev + 2 * value + next + 2) shr 2
+                }
+                // A quadratic knee above 80% gives flat peaks about 1 dB
+                // of headroom without changing gain on quieter passages.
+                val excess = kotlin.math.abs(result) - 26214
+                if (excess > 0) {
+                    val reduction = (excess * excess + 6554) / 13108
+                    result += if (result < 0) reduction else -reduction
+                }
+                if (result != value) changed++
+                output[i] = result.toByte()
+                output[i + 1] = (result shr 8).toByte()
+                i += 2
+            }
+            softened += changed
+            return super.write(output, 0, size)
+        }
+
+        private fun saturated(value: Int) = value == 32767 || value == -32768
+    }
+
     private class Refill(
         private val owner: AudioTrack.OnPlaybackPositionUpdateListener,
         private val field: Field,
@@ -106,6 +151,7 @@ internal object GluAudio {
         private var gap = 0L
         private var duration = 0L
         private var calls = 0
+        private var lastSoftened = 0L
 
         // A callback may already be queued when the guest destroys its player.
         private fun active(track: AudioTrack) =
@@ -139,9 +185,12 @@ internal object GluAudio {
             if (quiet) silent++
             calls++
             if (now - report < REPORT_NS || !active(track)) return
+            val softened = (track as GluTrack).softened
             ArmbatLog.i(TAG, "audio: Glu calls=$calls maxGapUs=${gap / 1000} " +
                 "maxRefillUs=${duration / 1000} head=${track.playbackHeadPosition} " +
-                "underruns=${track.underrunCount} silent=$silent near=$near samples=$samples")
+                "underruns=${track.underrunCount} silent=$silent near=$near samples=$samples " +
+                "softened=${softened - lastSoftened}")
+            lastSoftened = softened
             report = now
             gap = 0
             duration = 0
