@@ -3089,28 +3089,28 @@ struct JniBridge::Impl {
         // so; the block goes back into the array on release.
         add(JNI_IDX(GetPrimitiveArrayCritical), [this](HleCall& call) {
             switch (ArrayKindOf(HostEnv(), Resolve(call.Arg(1)))) {
-                case ArrayKind::kBoolean: ArrayElements<jboolean>(call); return;
-                case ArrayKind::kByte: ArrayElements<jbyte>(call); return;
-                case ArrayKind::kChar: ArrayElements<jchar>(call); return;
-                case ArrayKind::kShort: ArrayElements<jshort>(call); return;
-                case ArrayKind::kInt: ArrayElements<jint>(call); return;
-                case ArrayKind::kLong: ArrayElements<jlong>(call); return;
-                case ArrayKind::kFloat: ArrayElements<jfloat>(call); return;
-                case ArrayKind::kDouble: ArrayElements<jdouble>(call); return;
+                case ArrayKind::kBoolean: ArrayElements<jboolean>(call, /*critical=*/true); return;
+                case ArrayKind::kByte: ArrayElements<jbyte>(call, /*critical=*/true); return;
+                case ArrayKind::kChar: ArrayElements<jchar>(call, /*critical=*/true); return;
+                case ArrayKind::kShort: ArrayElements<jshort>(call, /*critical=*/true); return;
+                case ArrayKind::kInt: ArrayElements<jint>(call, /*critical=*/true); return;
+                case ArrayKind::kLong: ArrayElements<jlong>(call, /*critical=*/true); return;
+                case ArrayKind::kFloat: ArrayElements<jfloat>(call, /*critical=*/true); return;
+                case ArrayKind::kDouble: ArrayElements<jdouble>(call, /*critical=*/true); return;
                 case ArrayKind::kNone: call.Return(0); return;
             }
             call.Return(0);
         });
         add(JNI_IDX(ReleasePrimitiveArrayCritical), [this](HleCall& call) {
             switch (ArrayKindOf(HostEnv(), Resolve(call.Arg(1)))) {
-                case ArrayKind::kBoolean: ReleaseArrayElements<jboolean>(call); return;
-                case ArrayKind::kByte: ReleaseArrayElements<jbyte>(call); return;
-                case ArrayKind::kChar: ReleaseArrayElements<jchar>(call); return;
-                case ArrayKind::kShort: ReleaseArrayElements<jshort>(call); return;
-                case ArrayKind::kInt: ReleaseArrayElements<jint>(call); return;
-                case ArrayKind::kLong: ReleaseArrayElements<jlong>(call); return;
-                case ArrayKind::kFloat: ReleaseArrayElements<jfloat>(call); return;
-                case ArrayKind::kDouble: ReleaseArrayElements<jdouble>(call); return;
+                case ArrayKind::kBoolean: ReleaseArrayElements<jboolean>(call, /*critical=*/true); return;
+                case ArrayKind::kByte: ReleaseArrayElements<jbyte>(call, /*critical=*/true); return;
+                case ArrayKind::kChar: ReleaseArrayElements<jchar>(call, /*critical=*/true); return;
+                case ArrayKind::kShort: ReleaseArrayElements<jshort>(call, /*critical=*/true); return;
+                case ArrayKind::kInt: ReleaseArrayElements<jint>(call, /*critical=*/true); return;
+                case ArrayKind::kLong: ReleaseArrayElements<jlong>(call, /*critical=*/true); return;
+                case ArrayKind::kFloat: ReleaseArrayElements<jfloat>(call, /*critical=*/true); return;
+                case ArrayKind::kDouble: ReleaseArrayElements<jdouble>(call, /*critical=*/true); return;
                 case ArrayKind::kNone: return;
             }
         });
@@ -3686,7 +3686,7 @@ struct JniBridge::Impl {
     // copied in on the Get and back on Release unless the guest asks for
     // JNI_ABORT, which is what makes a byte array read from Java usable.
     template <typename T>
-    void ArrayElements(HleCall& call) {
+    void ArrayElements(HleCall& call, bool critical = false) {
         JNIEnv* env = HostEnv();
         jarray array = static_cast<jarray>(Resolve(call.Arg(1)));
         if (array == nullptr) {
@@ -3719,9 +3719,9 @@ struct JniBridge::Impl {
             // Java's object is what a later flush must not be overwritten with.
             MarkMirrorClean(call.Arg(1));
         }
-        // The pointer is handed out as a copy, so it has to keep following the
-        // array: see ElementsAlias.
-        if (length > 0) {
+        // Another thread returning from Java must not refresh a critical copy
+        // while the guest is filling it, e.g. a PCM block before release.
+        if (!critical && length > 0) {
             TrackAlias<T>(env, array, block, length, bytes);
         }
         if (call.Arg(2) != 0) {
@@ -3732,7 +3732,7 @@ struct JniBridge::Impl {
     }
 
     template <typename T>
-    void ReleaseArrayElements(HleCall& call) {
+    void ReleaseArrayElements(HleCall& call, bool critical = false) {
         JNIEnv* env = HostEnv();
         jarray array = static_cast<jarray>(Resolve(call.Arg(1)));
         const std::uint32_t block = call.Arg(2);
@@ -3755,7 +3755,9 @@ struct JniBridge::Impl {
         // on using the same pointer and releases it again later. Returning the
         // block here hands it to the next AllocateData, so another array's bytes
         // land in this one -- or the caller writes into whatever now owns it.
-        UntrackAlias(block);
+        if (!critical) {
+            UntrackAlias(block);
+        }
         if (mode != JNI_COMMIT) {
             imports.ReleaseData(block);
         }
