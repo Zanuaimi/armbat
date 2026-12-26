@@ -6,6 +6,7 @@ import android.os.SystemClock
 import java.lang.reflect.Field
 import java.util.Collections
 import java.util.WeakHashMap
+import kotlin.math.abs
 
 /**
  * Glu primes one silent block and refills from its position listener. With a
@@ -16,6 +17,10 @@ import java.util.WeakHashMap
 internal object GluAudio {
     private const val TAG = "Armbat"
     private const val FRAME_BYTES = 4
+    private const val FULL_SCALE = 32768
+    private const val KNEE = FULL_SCALE * 4 / 5
+    private const val KNEE_WIDTH = FULL_SCALE - KNEE
+    private const val FADE = FULL_SCALE / 16
     private const val REPORT_NS = 5_000_000_000L
     private val seen = Collections.synchronizedMap(WeakHashMap<AudioTrack, Boolean>())
 
@@ -95,6 +100,7 @@ internal object GluAudio {
         AudioTrack.MODE_STREAM, original.audioSessionId
     ) {
         private val output = ByteArray(bytes)
+        @Volatile
         var softened = 0L
             private set
 
@@ -110,20 +116,19 @@ internal object GluAudio {
             var i = 0
             while (i < size) {
                 val value = sample(data, i)
-                var result = value
-                // Round the edges of saturated peaks with a 1:2:1 filter.
-                // Step by a whole frame to keep left and right independent.
-                if (i >= FRAME_BYTES && i + FRAME_BYTES < size) {
-                    val prev = sample(data, i - FRAME_BYTES)
-                    val next = sample(data, i + FRAME_BYTES)
-                    if (saturated(prev) || saturated(value) || saturated(next))
-                        result = (prev + 2 * value + next + 2) shr 2
-                }
-                // A quadratic knee above 80% gives flat peaks about 1 dB
-                // of headroom without changing gain on quieter passages.
-                val excess = kotlin.math.abs(result) - 26214
+                // Exchange equal amounts between adjacent frames of the same
+                // channel. Never read across a period boundary.
+                var sum = 0
+                if (i >= FRAME_BYTES)
+                    sum += smooth(value, sample(data, i - FRAME_BYTES))
+                if (i + FRAME_BYTES < size)
+                    sum += smooth(value, sample(data, i + FRAME_BYTES))
+                var result = value + sum / (4 * FADE)
+
+                // A quadratic knee above 80% leaves about 1 dB of headroom.
+                val excess = abs(result) - KNEE
                 if (excess > 0) {
-                    val reduction = (excess * excess + 6554) / 13108
+                    val reduction = (excess * excess + KNEE_WIDTH) / (2 * KNEE_WIDTH)
                     result += if (result < 0) reduction else -reduction
                 }
                 if (result != value) changed++
@@ -131,11 +136,27 @@ internal object GluAudio {
                 output[i + 1] = (result shr 8).toByte()
                 i += 2
             }
-            softened += changed
-            return super.write(output, 0, size)
+            val written = super.write(output, 0, size)
+            if (written == size) {
+                softened += changed
+            } else {
+                // Only count samples actually accepted by AudioTrack.
+                var j = 0
+                while (j + 1 < written) {
+                    if (sample(data, j) != sample(output, j)) softened++
+                    j += 2
+                }
+            }
+            return written
         }
 
-        private fun saturated(value: Int) = value == 32767 || value == -32768
+        // Fade in the 1:2:1 filter near full scale. A hard switch at
+        // 32767 would make a one-bit change audible as a sudden jump.
+        private fun smooth(value: Int, neighbor: Int): Int {
+            val peak = maxOf(abs(value), abs(neighbor))
+            val weight = maxOf(0, peak - (FULL_SCALE - FADE))
+            return (neighbor - value) * weight
+        }
     }
 
     private class Refill(
