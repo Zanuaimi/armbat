@@ -1955,7 +1955,7 @@ struct JniBridge::Impl {
         (void)found;
     }
 
-    jobject Resolve(std::uint32_t handle) const {
+    jobject Resolve(std::uint32_t handle, char* mirror_kind = nullptr) const {
         const std::lock_guard lock(refs_mutex);
         std::uint32_t index = 0;
         if (!IndexLocked(handle, &index)) {
@@ -1967,6 +1967,9 @@ struct JniBridge::Impl {
             return nullptr;
         }
         refs[index - 1].touched = true;
+        if (mirror_kind != nullptr) {
+            *mirror_kind = refs[index - 1].mirror_kind;
+        }
         return refs[index - 1].object;
     }
 
@@ -3088,30 +3091,31 @@ struct JniBridge::Impl {
         // copying form, which the specification allows as long as isCopy says
         // so; the block goes back into the array on release.
         add(JNI_IDX(GetPrimitiveArrayCritical), [this](HleCall& call) {
-            switch (CriticalArrayKind(call.Arg(1))) {
-                case ArrayKind::kBoolean: ArrayElements<jboolean>(call, /*critical=*/true); return;
-                case ArrayKind::kByte: ArrayElements<jbyte>(call, /*critical=*/true); return;
-                case ArrayKind::kChar: ArrayElements<jchar>(call, /*critical=*/true); return;
-                case ArrayKind::kShort: ArrayElements<jshort>(call, /*critical=*/true); return;
-                case ArrayKind::kInt: ArrayElements<jint>(call, /*critical=*/true); return;
-                case ArrayKind::kLong: ArrayElements<jlong>(call, /*critical=*/true); return;
-                case ArrayKind::kFloat: ArrayElements<jfloat>(call, /*critical=*/true); return;
-                case ArrayKind::kDouble: ArrayElements<jdouble>(call, /*critical=*/true); return;
-                case ArrayKind::kNone: call.Return(0); return;
+            jarray array = nullptr;
+            switch (CriticalArray(call.Arg(1), array)) {
+                case 'Z': ArrayElements<jboolean>(call, array, /*critical=*/true); return;
+                case 'B': ArrayElements<jbyte>(call, array, /*critical=*/true); return;
+                case 'C': ArrayElements<jchar>(call, array, /*critical=*/true); return;
+                case 'S': ArrayElements<jshort>(call, array, /*critical=*/true); return;
+                case 'I': ArrayElements<jint>(call, array, /*critical=*/true); return;
+                case 'J': ArrayElements<jlong>(call, array, /*critical=*/true); return;
+                case 'F': ArrayElements<jfloat>(call, array, /*critical=*/true); return;
+                case 'D': ArrayElements<jdouble>(call, array, /*critical=*/true); return;
+                default: call.Return(0); return;
             }
-            call.Return(0);
         });
         add(JNI_IDX(ReleasePrimitiveArrayCritical), [this](HleCall& call) {
-            switch (CriticalArrayKind(call.Arg(1))) {
-                case ArrayKind::kBoolean: ReleaseArrayElements<jboolean>(call, /*critical=*/true); return;
-                case ArrayKind::kByte: ReleaseArrayElements<jbyte>(call, /*critical=*/true); return;
-                case ArrayKind::kChar: ReleaseArrayElements<jchar>(call, /*critical=*/true); return;
-                case ArrayKind::kShort: ReleaseArrayElements<jshort>(call, /*critical=*/true); return;
-                case ArrayKind::kInt: ReleaseArrayElements<jint>(call, /*critical=*/true); return;
-                case ArrayKind::kLong: ReleaseArrayElements<jlong>(call, /*critical=*/true); return;
-                case ArrayKind::kFloat: ReleaseArrayElements<jfloat>(call, /*critical=*/true); return;
-                case ArrayKind::kDouble: ReleaseArrayElements<jdouble>(call, /*critical=*/true); return;
-                case ArrayKind::kNone: return;
+            jarray array = nullptr;
+            switch (CriticalArray(call.Arg(1), array)) {
+                case 'Z': ReleaseArrayElements<jboolean>(call, array, /*critical=*/true); return;
+                case 'B': ReleaseArrayElements<jbyte>(call, array, /*critical=*/true); return;
+                case 'C': ReleaseArrayElements<jchar>(call, array, /*critical=*/true); return;
+                case 'S': ReleaseArrayElements<jshort>(call, array, /*critical=*/true); return;
+                case 'I': ReleaseArrayElements<jint>(call, array, /*critical=*/true); return;
+                case 'J': ReleaseArrayElements<jlong>(call, array, /*critical=*/true); return;
+                case 'F': ReleaseArrayElements<jfloat>(call, array, /*critical=*/true); return;
+                case 'D': ReleaseArrayElements<jdouble>(call, array, /*critical=*/true); return;
+                default: return;
             }
         });
 
@@ -3519,66 +3523,26 @@ struct JniBridge::Impl {
 
     // ---- arrays -----------------------------------------------------------
 
-    enum class ArrayKind {
-        kBoolean,
-        kByte,
-        kChar,
-        kShort,
-        kInt,
-        kLong,
-        kFloat,
-        kDouble,
-        kNone
-    };
-
-    static ArrayKind PrimitiveKind(char descriptor) {
-        switch (descriptor) {
-            case 'Z': return ArrayKind::kBoolean;
-            case 'B': return ArrayKind::kByte;
-            case 'C': return ArrayKind::kChar;
-            case 'S': return ArrayKind::kShort;
-            case 'I': return ArrayKind::kInt;
-            case 'J': return ArrayKind::kLong;
-            case 'F': return ArrayKind::kFloat;
-            case 'D': return ArrayKind::kDouble;
-            default: return ArrayKind::kNone;
+    // A mirrored argument already carries its primitive descriptor. Only
+    // inspect the Java class for arrays that arrived through another path.
+    char CriticalArray(std::uint32_t handle, jarray& array) {
+        char kind = 0;
+        array = static_cast<jarray>(Resolve(handle, &kind));
+        if (array != nullptr && kind != 0) {
+            return kind;
         }
-    }
-
-    ArrayKind CriticalArrayKind(std::uint32_t handle) {
-        // Primitive array arguments already carry their JNI descriptor.
-        // Avoid calling Class.getName twice per buffer on the mixer thread.
-        {
-            const std::lock_guard lock(refs_mutex);
-            std::uint32_t index = 0;
-            if (IndexLocked(handle, &index)) {
-                const auto kind = PrimitiveKind(refs[index - 1].mirror_kind);
-                if (kind != ArrayKind::kNone) {
-                    return kind;
-                }
-            }
-        }
-        return ArrayKindOf(HostEnv(), Resolve(handle));
-    }
-
-    // The element type of a primitive array. A critical section may not call
-    // back into the framework, and the guest may hand back any array, so the type
-    // is read from the array's own class name ("[I", "[F", ...). Resolving the
-    // array classes by FindClass would depend on which class loader the calling
-    // thread happens to see, and a wrong answer here is a null block the guest
-    // writes into.
-    ArrayKind ArrayKindOf(JNIEnv* env, jobject object) {
-        if (object == nullptr) {
+        JNIEnv* env = HostEnv();
+        if (array == nullptr) {
             if (LogAllowed("jni-array-null", 4)) {
                 ARMBAT_LOG_ERROR("Armbat", "jni: %s got a null array",
                                     EnvName(current_env_index));
             }
-            return ArrayKind::kNone;
+            return 0;
         }
-        jclass array_class = env->GetObjectClass(object);
+        jclass array_class = env->GetObjectClass(array);
         if (array_class == nullptr) {
             env->ExceptionClear();
-            return ArrayKind::kNone;
+            return 0;
         }
         jclass class_class = env->GetObjectClass(array_class);
         jmethodID get_name =
@@ -3602,19 +3566,16 @@ struct JniBridge::Impl {
         }
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
-            return ArrayKind::kNone;
+            return 0;
         }
-        if (name.size() == 2 && name[0] == '[') {
-            const auto kind = PrimitiveKind(name[1]);
-            if (kind != ArrayKind::kNone) {
-                return kind;
-            }
+        if (name.size() == 2 && ArrayElementKind(name.c_str()) != 0) {
+            return name[1];
         }
         if (LogAllowed("jni-array-kind", 4)) {
             ARMBAT_LOG_ERROR("Armbat", "jni: cannot tell the element type of %s",
                                 name.empty() ? "an object that is not an array" : name.c_str());
         }
-        return ArrayKind::kNone;
+        return 0;
     }
 
     template <typename T>
@@ -3709,9 +3670,8 @@ struct JniBridge::Impl {
     // copied in on the Get and back on Release unless the guest asks for
     // JNI_ABORT, which is what makes a byte array read from Java usable.
     template <typename T>
-    void ArrayElements(HleCall& call, bool critical = false) {
+    void ArrayElements(HleCall& call, jarray array, bool critical = false) {
         JNIEnv* env = HostEnv();
-        jarray array = static_cast<jarray>(Resolve(call.Arg(1)));
         if (array == nullptr) {
             call.Return(0);
             return;
@@ -3747,17 +3707,13 @@ struct JniBridge::Impl {
         if (!critical && length > 0) {
             TrackAlias<T>(env, array, block, length, bytes);
         }
-        if (call.Arg(2) != 0) {
-            const std::uint8_t is_copy = 1;
-            call.CopyOut(call.Arg(2), &is_copy, 1);
-        }
+        WriteIsCopy(call);
         call.Return(block);
     }
 
     template <typename T>
-    void ReleaseArrayElements(HleCall& call, bool critical = false) {
+    void ReleaseArrayElements(HleCall& call, jarray array, bool critical = false) {
         JNIEnv* env = HostEnv();
-        jarray array = static_cast<jarray>(Resolve(call.Arg(1)));
         const std::uint32_t block = call.Arg(2);
         if (block == 0) {
             return;
@@ -3879,8 +3835,12 @@ struct JniBridge::Impl {
     template <typename T, typename Add>
     void AddArrayType(Add& add, std::size_t elements, std::size_t release, std::size_t get_region,
                       std::size_t set_region, std::size_t create) {
-        add(elements, [this](HleCall& call) { ArrayElements<T>(call); });
-        add(release, [this](HleCall& call) { ReleaseArrayElements<T>(call); });
+        add(elements, [this](HleCall& call) {
+            ArrayElements<T>(call, static_cast<jarray>(Resolve(call.Arg(1))));
+        });
+        add(release, [this](HleCall& call) {
+            ReleaseArrayElements<T>(call, static_cast<jarray>(Resolve(call.Arg(1))));
+        });
         add(get_region, [this](HleCall& call) { GetArrayRegion<T>(call); });
         add(set_region, [this](HleCall& call) { SetArrayRegion<T>(call); });
         add(create, [this](HleCall& call) { NewArray<T>(call); });
