@@ -17,6 +17,7 @@ import kotlin.math.abs
 internal object GluAudio {
     private const val TAG = "Armbat"
     private const val FRAME_BYTES = 4
+    private const val GUN_BROS_PERIOD = 1772
     private const val GUN_BROS_RESERVE_MS = 55
     private const val FULL_SCALE = 32768
     private const val KNEE = FULL_SCALE * 4 / 5
@@ -48,29 +49,35 @@ internal object GluAudio {
             // Gun Bros passes this byte count to both its native mixer and
             // AudioTrack.write. Use four ~20 ms refills per original block.
             val gunBros = owner.javaClass.name == "com.glu.android.gunbros_free.GunBros"
-            val sizes = if (gunBros && originalPeriod == 1772) {
+            val sizes = if (gunBros && originalPeriod == GUN_BROS_PERIOD) {
                 try {
                     val bytes = field.declaringClass.getDeclaredField("m_PCMBufferSizeInBytes")
                     val frames = field.declaringClass.getDeclaredField("m_PCMBufferSizeInFrames")
                     bytes.isAccessible = true
                     frames.isAccessible = true
-                    if (bytes.getInt(owner) == buffer.size && frames.getInt(owner) == originalPeriod)
-                        bytes to frames else null
+                    if (bytes.type == Int::class.javaPrimitiveType &&
+                        frames.type == Int::class.javaPrimitiveType &&
+                        bytes.getInt(owner) == buffer.size && frames.getInt(owner) == originalPeriod
+                    ) {
+                        bytes to frames
+                    } else null
                 } catch (_: ReflectiveOperationException) {
                     null
                 }
             } else null
             val period = if (sizes != null) originalPeriod / 4 else originalPeriod
-            val payload = period * FRAME_BYTES
+            // GetPrimitiveArrayCritical copies the entire array both ways.
+            // Keep one reusable array sized to the actual mixer request.
+            val block = if (sizes != null) ByteArray(period * FRAME_BYTES) else buffer
             if (seen.put(original, true) != null) return
 
             // The constructor fixes capacity. Prepare the replacement before
             // publishing it so a short write leaves the guest's track intact.
-            val track = GluTrack(original, buffer.size, payload)
+            val track = GluTrack(original, buffer.size, block.size)
             pending = track
             check(track.bufferSizeInFrames >= originalPeriod * 2) { "capacity" }
             // Keep the same scheduling margin even with shorter refills.
-            val reserve = if (gunBros) {
+            val reserve = if (sizes != null) {
                 minOf(originalPeriod, (track.sampleRate * GUN_BROS_RESERVE_MS + 999) / 1000)
             } else {
                 period
@@ -78,7 +85,7 @@ internal object GluAudio {
             val threshold = track.setStartThresholdInFrames(period)
             check(threshold in 1..(originalPeriod * 2)) { "threshold=$threshold" }
             // Use the same default callback looper as Glu's original track.
-            track.setPlaybackPositionUpdateListener(Refill(owner, field, pcm, payload))
+            track.setPlaybackPositionUpdateListener(Refill(owner, field, pcm, block))
             val result = track.setPositionNotificationPeriod(period)
             check(result == AudioTrack.SUCCESS) { "period result=$result" }
 
@@ -103,13 +110,15 @@ internal object GluAudio {
             } else {
                 val (bytes, frames) = sizes
                 if (bytes.getInt(owner) != buffer.size || frames.getInt(owner) != originalPeriod) return
-                // Keep the original allocation. Restore the guest's sizes if
-                // publishing the replacement fails.
+                // Shrink the request before the array. Restore the larger
+                // array first if publishing the new track fails.
                 try {
-                    bytes.setInt(owner, payload)
+                    bytes.setInt(owner, block.size)
                     frames.setInt(owner, period)
+                    pcm.set(owner, block)
                     field.set(owner, track)
                 } catch (failure: Exception) {
+                    pcm.set(owner, buffer)
                     bytes.setInt(owner, buffer.size)
                     frames.setInt(owner, originalPeriod)
                     throw failure
@@ -204,7 +213,7 @@ internal object GluAudio {
         private val owner: AudioTrack.OnPlaybackPositionUpdateListener,
         private val field: Field,
         private val pcm: Field,
-        private val payload: Int
+        private val block: ByteArray
     ) : AudioTrack.OnPlaybackPositionUpdateListener {
         private var last = 0L
         private var report = 0L
@@ -219,7 +228,7 @@ internal object GluAudio {
         // A callback may already be queued when the guest destroys its player.
         private fun active(track: AudioTrack) =
             field.get(owner) === track && track.state == AudioTrack.STATE_INITIALIZED &&
-                track.playState == AudioTrack.PLAYSTATE_PLAYING && pcm.get(owner) != null
+                track.playState == AudioTrack.PLAYSTATE_PLAYING && pcm.get(owner) === block
 
         override fun onMarkerReached(track: AudioTrack) {
             if (active(track)) owner.onMarkerReached(track)
@@ -235,17 +244,17 @@ internal object GluAudio {
             duration = maxOf(duration, SystemClock.elapsedRealtimeNanos() - now)
             // Glu leaves the just-submitted stereo PCM16 block in this array.
             // Count samples only, without copying or logging audio data.
-            val data = pcm.get(owner) as? ByteArray ?: return
-            if (data.size < payload) return
+            if (pcm.get(owner) !== block) return
+            val data = block
             var quiet = true
             var i = 0
-            while (i + 1 < payload) {
+            while (i + 1 < data.size) {
                 val sample = (data[i].toInt() and 255) or (data[i + 1].toInt() shl 8)
                 if (sample != 0) quiet = false
                 if (sample >= 32440 || sample <= -32440) near++
                 i += 2
             }
-            samples += payload / 2
+            samples += data.size / 2
             if (quiet) silent++
             calls++
             if (now - report < REPORT_NS || !active(track)) return
