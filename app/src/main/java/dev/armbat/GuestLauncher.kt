@@ -1883,7 +1883,13 @@ class GuestLauncher(
      */
     private val externalRequests = HashMap<Int, ExternalRequest>()
     private var nextExternalRequestCode = 0x7700
-    private val signIns = SignInRequests<Runnable>()
+    private class PendingSignIn(
+        val request: ExternalRequest,
+        val provider: MicroGComponents.Installed,
+        val timeout: Runnable,
+    )
+
+    private val signIns = SignInRequests<PendingSignIn>()
     private val signInHandler = Handler(Looper.getMainLooper())
 
     // Both child activities and Instrumentation can receive the launch.
@@ -1911,15 +1917,14 @@ class GuestLauncher(
             return true
         }
 
-        val hostCode = allocateExternalRequestCode()
-        val timeout = Runnable {
-            if (signIns.expire(hostCode)) {
-                externalRequests.remove(hostCode)
-                cancel()
-            }
+        val hostCode = signIns.allocate() ?: run {
+            cancel()
+            return true
         }
-        externalRequests[hostCode] = request
-        signIns.add(hostCode, timeout)
+        val timeout = Runnable {
+            if (signIns.finish(hostCode) != null) cancel()
+        }
+        signIns.add(hostCode, PendingSignIn(request, selected, timeout))
         try {
             // Keep the guest's configuration intact. Only the provider can
             // validate the caller and grant a successful sign-in.
@@ -1927,9 +1932,7 @@ class GuestLauncher(
             host.startActivityForResult(auth, hostCode)
             signInHandler.postDelayed(timeout, 180_000L)
         } catch (_: RuntimeException) {
-            signIns.finish(hostCode)
-            externalRequests.remove(hostCode)
-            cancel()
+            if (signIns.finish(hostCode) != null) cancel()
         }
         return true
     }
@@ -1937,8 +1940,8 @@ class GuestLauncher(
     private fun allocateExternalRequestCode(): Int {
         while (true) {
             val code = nextExternalRequestCode
-            nextExternalRequestCode = if (code >= 0xfffe) 0x7700 else code + 1
-            if (code !in externalRequests && code !in signIns) {
+            nextExternalRequestCode = if (code + 1 >= SignInRequests.FIRST) 0x7700 else code + 1
+            if (code !in externalRequests) {
                 return code
             }
         }
@@ -3341,6 +3344,9 @@ class GuestLauncher(
             return
         }
         hosted.destroyed = true
+        signIns.discardIf({ it.request.activity === hosted.activity }) {
+            signInHandler.removeCallbacks(it.timeout)
+        }
         if (this.hosted === hosted) {
             this.hosted = null
         }
@@ -3494,9 +3500,22 @@ class GuestLauncher(
      * androidx).
      */
     fun onHostActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-        if (signIns.consumeLateResult(requestCode)) return true
-        val timeout = signIns.finish(requestCode)
-        if (timeout != null) signInHandler.removeCallbacks(timeout)
+        if (signIns.issued(requestCode)) {
+            val pending = signIns.finish(requestCode) ?: return true
+            signInHandler.removeCallbacks(pending.timeout)
+            val current = session ?: return true
+            val request = pending.request
+            if (current.stack.none { it.activity === request.activity && !it.destroyed }) return true
+            val provider = pending.provider
+            if ((resultCode == Activity.RESULT_OK && data == null) ||
+                !provider.sameProvider(MicroGComponents.active(host)) ||
+                !PlayGamesSignIn.available(host, provider)
+            ) {
+                return deliverExternal(request, Activity.RESULT_CANCELED, null)
+            }
+            data?.setExtrasClassLoader(current.prepared.loader)
+            return deliverExternal(request, resultCode, data)
+        }
         val request = externalRequests.remove(requestCode)
         if (request == null) {
             // A request that left through the platform's own instrumentation
@@ -3510,14 +3529,6 @@ class GuestLauncher(
                 return true
             }
             return false
-        }
-        if (timeout != null) {
-            val current = session ?: return true
-            if (current.stack.none { it.activity === request.activity && !it.destroyed }) return true
-            if (resultCode == Activity.RESULT_OK && data == null) {
-                return deliverExternal(request, Activity.RESULT_CANCELED, null)
-            }
-            data?.setExtrasClassLoader(current.prepared.loader)
         }
         return deliverExternal(request, resultCode, data)
     }

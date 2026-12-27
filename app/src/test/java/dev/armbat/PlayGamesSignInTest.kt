@@ -31,27 +31,50 @@ class PlayGamesSignInTest {
     }
 
     @Test
-    fun completionPreventsTimeoutAndKeepsOtherRequests() {
+    fun completionOrTimeoutConsumesTheRequestExactlyOnce() {
         val requests = SignInRequests<String>()
-        requests.add(4, "one")
-        requests.add(5, "two")
-        assertEquals("one", requests.finish(4))
-        assertFalse(requests.expire(4))
-        assertNull(requests.finish(4))
-        assertEquals("two", requests.finish(5))
+        val code = checkNotNull(requests.allocate())
+        requests.add(code, "caller")
+        assertEquals("caller", requests.finish(code))
+        assertNull(requests.finish(code))
+        assertTrue(requests.issued(code))
+        assertFalse(requests.issued(code - 1))
+        assertFalse(requests.issued(code + 1))
     }
 
     @Test
-    fun timeoutCancelsOnceAndConsumesTheLateResult() {
+    fun closingOneActivityLeavesOtherRequestsIntact() {
         val requests = SignInRequests<String>()
-        requests.add(4, "one")
-        assertTrue(requests.expire(4))
-        assertFalse(requests.expire(4))
-        assertTrue(4 in requests)
-        assertTrue(requests.consumeLateResult(4))
-        assertFalse(4 in requests)
-        requests.add(4, "next")
+        val first = checkNotNull(requests.allocate())
+        val second = checkNotNull(requests.allocate())
+        requests.add(first, "closed")
+        requests.add(second, "live")
+        val discarded = mutableListOf<String>()
+        requests.discardIf({ it == "closed" }) { discarded.add(it) }
+        assertEquals(listOf("closed"), discarded)
+        assertNull(requests.finish(first))
+        assertTrue(requests.issued(first))
+        assertEquals("live", requests.finish(second))
+    }
+
+    @Test
+    fun teardownDoesNotRecycleCodesForLateReplies() {
+        val requests = SignInRequests<String>()
+        val code = checkNotNull(requests.allocate())
+        requests.add(code, "closed")
         requests.clear()
-        assertNull(requests.finish(4))
+        assertTrue(requests.issued(code))
+        assertNull(requests.finish(code))
+        assertTrue(checkNotNull(requests.allocate()) > code)
+    }
+
+    @Test
+    fun exhaustionDoesNotWrapIntoOtherRequestCodes() {
+        val requests = SignInRequests<String>()
+        for (code in SignInRequests.FIRST..0xfffe) {
+            assertEquals(code, checkNotNull(requests.allocate()))
+        }
+        assertNull(requests.allocate())
+        assertFalse(requests.issued(0xffff))
     }
 }

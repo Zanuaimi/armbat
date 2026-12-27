@@ -37,30 +37,38 @@ internal object PlayGamesSignIn {
     }
 }
 
-// Host request codes are reused. Keep a timed-out code reserved until its
-// Android reply arrives so it cannot be delivered to a different guest.
+// Issue each sign-in code once during the lifetime of this launcher. Even
+// after a timeout or activity teardown, a reply belongs to the old request.
 internal class SignInRequests<T : Any> {
-    private val pending = mutableMapOf<Int, T>()
-    private val expired = mutableSetOf<Int>()
+    companion object {
+        const val FIRST = 0xf000
+        private const val LAST = 0xfffe
+    }
 
-    operator fun contains(code: Int) = code in pending || code in expired
+    private var next = FIRST
+    private val pending = mutableMapOf<Int, T>()
+
+    fun allocate(): Int? = if (next <= LAST) next++ else null
+
+    fun issued(code: Int): Boolean = code in FIRST until next
 
     fun add(code: Int, value: T) {
-        check(code !in this)
+        check(issued(code) && code !in pending)
         pending[code] = value
     }
 
     fun finish(code: Int): T? = pending.remove(code)
 
-    fun expire(code: Int): Boolean {
-        if (finish(code) == null) return false
-        return expired.add(code)
+    fun discardIf(matches: (T) -> Boolean, onDiscard: (T) -> Unit) {
+        val iterator = pending.values.iterator()
+        while (iterator.hasNext()) {
+            val value = iterator.next()
+            if (matches(value)) {
+                iterator.remove()
+                onDiscard(value)
+            }
+        }
     }
 
-    fun consumeLateResult(code: Int) = expired.remove(code)
-
-    fun clear() {
-        pending.clear()
-        expired.clear()
-    }
+    fun clear() = pending.clear()
 }
