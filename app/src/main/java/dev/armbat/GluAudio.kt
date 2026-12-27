@@ -11,12 +11,13 @@ import kotlin.math.abs
 /**
  * Glu primes one silent block and refills from its position listener. With a
  * notification period equal to that block the queue is empty by the time
- * the mixer starts. Keep one more period queued, without changing how many
+ * the mixer starts. Keep a refill reserve queued, without changing how many
  * frames the guest produces per callback.
  */
 internal object GluAudio {
     private const val TAG = "Armbat"
     private const val FRAME_BYTES = 4
+    private const val GUN_BROS_RESERVE_MS = 55
     private const val FULL_SCALE = 32768
     private const val KNEE = FULL_SCALE * 4 / 5
     private const val KNEE_WIDTH = FULL_SCALE - KNEE
@@ -51,6 +52,14 @@ internal object GluAudio {
             val track = GluTrack(original, buffer.size)
             pending = track
             check(track.bufferSizeInFrames >= period * 2) { "capacity" }
+            // Each notification replaces exactly one period, so the initial
+            // surplus also sets the steady-state lead. Gun Bros uses ~80 ms
+            // periods and needs about 47 ms for late callbacks and mixing.
+            val reserve = if (owner.javaClass.name == "com.glu.android.gunbros_free.GunBros") {
+                minOf(period, (track.sampleRate * GUN_BROS_RESERVE_MS + 999) / 1000)
+            } else {
+                period
+            }
             val threshold = track.setStartThresholdInFrames(period)
             check(threshold in 1..(period * 2)) { "threshold=$threshold" }
             // Use the same default callback looper as Glu's original track.
@@ -59,7 +68,8 @@ internal object GluAudio {
             check(result == AudioTrack.SUCCESS) { "period result=$result" }
 
             // Do not reuse the guest's writable buffer for startup silence.
-            val silence = ByteArray(buffer.size * 2)
+            val primeFrames = maxOf(period + reserve, threshold)
+            val silence = ByteArray(primeFrames * FRAME_BYTES)
             var offset = 0
             while (offset < silence.size) {
                 val written = track.write(silence, offset, silence.size - offset,
@@ -83,7 +93,7 @@ internal object GluAudio {
             }
             ArmbatLog.i(TAG, "audio: Glu primed period=$period frames=${track.bufferSizeInFrames} " +
                 "rate=${track.sampleRate} periodUs=${period * 1_000_000L / track.sampleRate} " +
-                "threshold=$threshold")
+                "threshold=$threshold primedFrames=$primeFrames")
         } catch (failure: Exception) {
             ArmbatLog.i(TAG, "audio: Glu setup failed ${failure.javaClass.simpleName}: " +
                 "${failure.message}")
