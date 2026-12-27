@@ -76,12 +76,6 @@ internal object GluAudio {
             val track = GluTrack(original, buffer.size, block.size)
             pending = track
             check(track.bufferSizeInFrames >= originalPeriod * 2) { "capacity" }
-            // Keep the same scheduling margin even with shorter refills.
-            val reserve = if (sizes != null) {
-                minOf(originalPeriod, (track.sampleRate * GUN_BROS_RESERVE_MS + 999) / 1000)
-            } else {
-                period
-            }
             val threshold = track.setStartThresholdInFrames(period)
             check(threshold in 1..(originalPeriod * 2)) { "threshold=$threshold" }
             // Use the same default callback looper as Glu's original track.
@@ -90,7 +84,7 @@ internal object GluAudio {
             check(result == AudioTrack.SUCCESS) { "period result=$result" }
 
             // Do not reuse the guest's writable buffer for startup silence.
-            val primeFrames = maxOf(period + reserve, threshold)
+            val primeFrames = startupFrames(originalPeriod, period, track.sampleRate, threshold)
             val silence = ByteArray(primeFrames * FRAME_BYTES)
             var offset = 0
             while (offset < silence.size) {
@@ -142,6 +136,57 @@ internal object GluAudio {
         }
     }
 
+    internal fun startupFrames(originalPeriod: Int, period: Int, rate: Int, threshold: Int): Int {
+        val reserve = if (period < originalPeriod) {
+            minOf(originalPeriod, (rate * GUN_BROS_RESERVE_MS + 999) / 1000)
+        } else {
+            period
+        }
+        return maxOf(period + reserve, threshold)
+    }
+
+    private fun readSample(data: ByteArray, i: Int) =
+        (data[i].toInt() and 255) or (data[i + 1].toInt() shl 8)
+
+    // Fade in the 1:2:1 filter near full scale. A hard switch at
+    // 32767 would make a one-bit change audible as a sudden jump.
+    private fun smooth(value: Int, neighbor: Int): Int {
+        val peak = maxOf(abs(value), abs(neighbor))
+        val weight = maxOf(0, peak - (FULL_SCALE - FADE))
+        return (neighbor - value) * weight
+    }
+
+    // Render into the track's scratch space, leaving the guest array intact.
+    internal fun soften(data: ByteArray, output: ByteArray): Int {
+        val size = output.size
+        require(size <= data.size && size % FRAME_BYTES == 0)
+        var changed = 0
+        var i = 0
+        while (i < size) {
+            val value = readSample(data, i)
+            // Exchange equal amounts between adjacent frames of the same
+            // channel. Never read across a period boundary.
+            var sum = 0
+            if (i >= FRAME_BYTES)
+                sum += smooth(value, readSample(data, i - FRAME_BYTES))
+            if (i + FRAME_BYTES < size)
+                sum += smooth(value, readSample(data, i + FRAME_BYTES))
+            var result = value + sum / (4 * FADE)
+
+            // A quadratic knee above 80% leaves about 1 dB of headroom.
+            val excess = abs(result) - KNEE
+            if (excess > 0) {
+                val reduction = (excess * excess + KNEE_WIDTH) / (2 * KNEE_WIDTH)
+                result += if (result < 0) reduction else -reduction
+            }
+            if (result != value) changed++
+            output[i] = result.toByte()
+            output[i + 1] = (result shr 8).toByte()
+            i += 2
+        }
+        return changed
+    }
+
     // Glu writes one stereo PCM16 period from its listener. Its mixer already
     // clamps overlapping effects, so soften sharp edges before submission.
     // Keep the original bytes intact for the guest and the refill counters.
@@ -154,38 +199,12 @@ internal object GluAudio {
         var softened = 0L
             private set
 
-        private fun sample(data: ByteArray, i: Int) =
-            (data[i].toInt() and 255) or (data[i + 1].toInt() shl 8)
-
         @Synchronized
         override fun write(data: ByteArray, offset: Int, size: Int): Int {
             if (offset != 0 || size != output.size || size > data.size)
                 return super.write(data, offset, size)
 
-            var changed = 0
-            var i = 0
-            while (i < size) {
-                val value = sample(data, i)
-                // Exchange equal amounts between adjacent frames of the same
-                // channel. Never read across a period boundary.
-                var sum = 0
-                if (i >= FRAME_BYTES)
-                    sum += smooth(value, sample(data, i - FRAME_BYTES))
-                if (i + FRAME_BYTES < size)
-                    sum += smooth(value, sample(data, i + FRAME_BYTES))
-                var result = value + sum / (4 * FADE)
-
-                // A quadratic knee above 80% leaves about 1 dB of headroom.
-                val excess = abs(result) - KNEE
-                if (excess > 0) {
-                    val reduction = (excess * excess + KNEE_WIDTH) / (2 * KNEE_WIDTH)
-                    result += if (result < 0) reduction else -reduction
-                }
-                if (result != value) changed++
-                output[i] = result.toByte()
-                output[i + 1] = (result shr 8).toByte()
-                i += 2
-            }
+            val changed = soften(data, output)
             val written = super.write(output, 0, size)
             if (written == size) {
                 softened += changed
@@ -193,19 +212,11 @@ internal object GluAudio {
                 // Only count samples actually accepted by AudioTrack.
                 var j = 0
                 while (j + 1 < written) {
-                    if (sample(data, j) != sample(output, j)) softened++
+                    if (readSample(data, j) != readSample(output, j)) softened++
                     j += 2
                 }
             }
             return written
-        }
-
-        // Fade in the 1:2:1 filter near full scale. A hard switch at
-        // 32767 would make a one-bit change audible as a sudden jump.
-        private fun smooth(value: Int, neighbor: Int): Int {
-            val peak = maxOf(abs(value), abs(neighbor))
-            val weight = maxOf(0, peak - (FULL_SCALE - FADE))
-            return (neighbor - value) * weight
         }
     }
 
@@ -249,7 +260,7 @@ internal object GluAudio {
             var quiet = true
             var i = 0
             while (i + 1 < data.size) {
-                val sample = (data[i].toInt() and 255) or (data[i + 1].toInt() shl 8)
+                val sample = readSample(data, i)
                 if (sample != 0) quiet = false
                 if (sample >= 32440 || sample <= -32440) near++
                 i += 2
