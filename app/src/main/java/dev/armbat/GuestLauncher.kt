@@ -2023,7 +2023,7 @@ class GuestLauncher(
             if (startGuestActivity(intent, requestCode)) {
                 return null
             }
-            ArmbatLog.i(TAG, "guest startActivity leaves the container: $intent")
+            ArmbatLog.i(TAG, "guest startActivity leaves the container")
             val activity = who as? Activity
             if (requestCode < 0 || activity == null) {
                 host.startActivity(intent, options)

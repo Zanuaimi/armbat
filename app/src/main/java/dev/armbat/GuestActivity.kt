@@ -255,7 +255,9 @@ class GuestActivity : ComponentActivity() {
                 return
             }
         }
-        if (page == null && !askedPermissions) {
+        if (page != null) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else if (!askedPermissions) {
             val missing = GuestPermissions.missing(this, guest, path)
             if (missing.isNotEmpty()) {
                 askedPermissions = true

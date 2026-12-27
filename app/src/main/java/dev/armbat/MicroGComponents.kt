@@ -87,8 +87,13 @@ object MicroGComponents {
         val installedAt: Long,
         val source: Source = Source.PRIVATE,
         val gmsVersion: String = version,
+        val gmsPackageName: String = GMS.packageName,
         val vendingVersion: String? = null,
     ) {
+        fun sameProvider(other: Installed?): Boolean =
+            other != null && source == other.source && gmsPackageName == other.gmsPackageName &&
+                gms == other.gms && installedAt == other.installedAt && gmsVersion == other.gmsVersion
+
         val bytes: Long get() = gms.length() + (vending?.length() ?: 0L)
         val recommended: Boolean get() = matchesRecommended(version)
     }
@@ -184,6 +189,7 @@ object MicroGComponents {
             vending = vendingPath?.let(::File),
             installedAt = gmsPackage.lastUpdateTime,
             source = Source.DEVICE,
+            gmsPackageName = gmsPackage.packageName,
             gmsVersion = gmsVersion,
             vendingVersion = vendingInfo?.let(::versionOf),
         )

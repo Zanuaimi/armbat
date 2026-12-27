@@ -222,7 +222,7 @@ fun MicroGScreen(onBack: () -> Unit) {
                     MicroGSectionLabel(stringResource(R.string.microg_components_label))
                     MicroGComponentRow(
                         name = "GmsCore",
-                        packageName = MicroGComponents.GMS.packageName,
+                        packageName = current.gmsPackageName,
                         role = stringResource(R.string.microg_gmscore_role),
                         state = stringResource(R.string.microg_component_present),
                         present = true,
@@ -404,18 +404,22 @@ private fun MicroGPages(current: MicroGComponents.Installed, enabled: Boolean) {
         Spacer(Modifier.height(8.dp))
         MicroGActionButton(stringResource(page.label), enabled, Modifier.fillMaxWidth()) {
             message = null
+            // The user may have replaced or removed microG while this page
+            // was in the background. Never switch account providers silently.
+            val active = MicroGComponents.active(context)
+            if (!current.sameProvider(active)) {
+                message = R.string.microg_page_failed
+                return@MicroGActionButton
+            }
             try {
-                if (current.source == MicroGComponents.Source.PRIVATE) {
-                    GuestActivity.start(context, current.gms.absolutePath, context.getString(page.label),
-                        null, page = page)
-                } else {
-                    val active = MicroGComponents.active(context)
-                    if (active?.source != MicroGComponents.Source.DEVICE || active.gms != current.gms) {
-                        message = R.string.microg_page_failed
-                    } else {
-                        context.startActivity(Intent(page.action)
-                            .setClassName(MicroGComponents.GMS.packageName, page.activity))
-                    }
+                when (current.source) {
+                    MicroGComponents.Source.PRIVATE -> GuestActivity.start(
+                        context, current.gms.absolutePath, context.getString(page.label),
+                        iconPath = null, page = page,
+                    )
+                    MicroGComponents.Source.DEVICE -> context.startActivity(
+                        Intent(page.action).setClassName(current.gmsPackageName, page.activity),
+                    )
                 }
             } catch (_: IllegalStateException) {
                 message = R.string.error_app_running
