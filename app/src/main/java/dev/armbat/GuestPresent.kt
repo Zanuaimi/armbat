@@ -57,7 +57,7 @@ object GuestPresent {
         attribList: IntArray?,
     ): javax.microedition.khronos.egl.EGLContext? {
         val context = egl.eglCreateContext(display, config, shareContext, attribList)
-        if (context != null && context != EGL10.EGL_NO_CONTEXT) {
+        if (context != null) {
             nativeContextChanged()
         }
         return context
@@ -94,7 +94,7 @@ object GuestPresent {
         offset: Int,
     ): android.opengl.EGLContext? {
         val context = EGL14.eglCreateContext(display, config, shareContext, attribList, offset)
-        if (context != null && context != EGL14.EGL_NO_CONTEXT) {
+        if (context != null) {
             nativeContextChanged()
         }
         return context
