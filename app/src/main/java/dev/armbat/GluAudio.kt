@@ -46,7 +46,7 @@ internal object GluAudio {
             val buffer = pcm.get(owner) as? ByteArray ?: return
             if (buffer.size != originalPeriod * FRAME_BYTES || buffer.any { it != 0.toByte() }) return
             // Gun Bros passes this byte count to both its native mixer and
-            // AudioTrack.write. Halve the callback period and payload together.
+            // AudioTrack.write. Use four ~20 ms refills per original block.
             val gunBros = owner.javaClass.name == "com.glu.android.gunbros_free.GunBros"
             val sizes = if (gunBros && originalPeriod == 1772) {
                 try {
@@ -60,7 +60,7 @@ internal object GluAudio {
                     null
                 }
             } else null
-            val period = if (sizes != null) originalPeriod / 2 else originalPeriod
+            val period = if (sizes != null) originalPeriod / 4 else originalPeriod
             val payload = period * FRAME_BYTES
             if (seen.put(original, true) != null) return
 
