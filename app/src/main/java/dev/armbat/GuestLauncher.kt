@@ -2086,8 +2086,8 @@ class GuestLauncher(
         val libraryDir: String?,
     )
 
-    private fun prepare(apkPath: String): Prepared {
-        val activity = launchableActivity(apkPath)
+    private fun prepare(apkPath: String, page: MicroGPage?): Prepared {
+        val activity = launchableActivity(apkPath, page)
             ?: throw IllegalStateException(host.getString(R.string.error_no_activity))
         val name = activity.name
         // The archive's package names its data and obb folder on the shared
@@ -2320,7 +2320,7 @@ class GuestLauncher(
      * hierarchy, and the guest's own code has to start on the thread the
      * platform would have started it on (see loadArchive below).
      */
-    private fun start(prepared: Prepared) {
+    private fun start(prepared: Prepared, page: MicroGPage?) {
         // The archive's own network switch. The guest's sockets are answered by
         // the container, so the choice has to be in place before the kernel is
         // built, not when the first request arrives.
@@ -2548,7 +2548,9 @@ class GuestLauncher(
                 // The intent names the archive, so an application that reads
                 // the component it was started with sees the package its
                 // PackageManager knows, not the container's.
-                Intent().setClassName(prepared.packageName, prepared.name),
+                Intent().setClassName(prepared.packageName, prepared.name).apply {
+                    if (page != null) action = page.action
+                },
                 -1,
             ),
         )
@@ -3583,7 +3585,7 @@ class GuestLauncher(
      * window and its lifecycle are then created on the main thread.
      * The callback reports null on success.
      */
-    fun launch(apkPath: String, onResult: (String?) -> Unit) {
+    fun launch(apkPath: String, page: MicroGPage? = null, onResult: (String?) -> Unit) {
         // One world per process: the JIT, the guest heap and the archive's
         // libraries are mapped once, and a second prepare would rebind native
         // methods the running world already uses. Two hosts can exist in one
@@ -3609,7 +3611,7 @@ class GuestLauncher(
             var prepared: Prepared? = null
             var failure: String? = null
             try {
-                prepared = prepare(apkPath)
+                prepared = prepare(apkPath, page)
             } catch (error: Throwable) {
                 ArmbatLog.e(TAG, "guest launch failed", error)
                 failure = "${error.javaClass.simpleName}: ${error.message ?: host.getString(R.string.error_no_message)}"
@@ -3629,7 +3631,7 @@ class GuestLauncher(
                     return@runOnUiThread
                 }
                 onResult(try {
-                    start(ready)
+                    start(ready, page)
                     null
                 } catch (error: Throwable) {
                     ArmbatLog.e(TAG, "guest launch failed", error)
@@ -4375,13 +4377,26 @@ class GuestLauncher(
     private fun satisfiedWithoutAsking(): Set<String> =
         if (GuestStorage.isAvailable()) STORAGE_FROM_ALL_FILES else emptySet()
 
-    private fun launchableActivity(apkPath: String): android.content.pm.ActivityInfo? {
+    private fun launchableActivity(apkPath: String, page: MicroGPage?): android.content.pm.ActivityInfo? {
         @Suppress("DEPRECATION")
         val archive = host.packageManager.getPackageArchiveInfo(
             apkPath,
             PackageManager.GET_ACTIVITIES or PackageManager.GET_META_DATA,
         ) ?: return null
         val activities = archive.activities ?: return null
+        if (page != null) {
+            val installed = MicroGComponents.active(host) ?: return null
+            if (installed.source != MicroGComponents.Source.PRIVATE ||
+                installed.gms.absolutePath != apkPath ||
+                archive.packageName != MicroGComponents.GMS.packageName) return null
+            // This runs on the preparation worker. Verify the actual bytes
+            // again before presenting an account screen from private storage.
+            val asset = MicroGComponents.GMS
+            kotlinx.coroutines.runBlocking {
+                RangeDownloader.verify(installed.gms, asset.size, asset.sha256)
+            }
+            return activities.firstOrNull { it.name == page.activity && it.enabled && it.exported }
+        }
         for (activity in activities) {
             ArmbatLog.i(TAG, "activity in manifest: ${activity.name}")
         }

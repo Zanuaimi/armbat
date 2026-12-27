@@ -1,5 +1,6 @@
 package dev.armbat
 
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,6 +37,15 @@ import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
+
+// Only exported GmsCore entry points can be requested by the standalone host.
+enum class MicroGPage(val label: Int, val activity: String, val action: String) {
+    SETTINGS(R.string.microg_open_settings, "org.microg.gms.ui.MainSettingsActivity", Intent.ACTION_MAIN),
+    LOGIN(R.string.microg_add_account, "org.microg.gms.auth.login.LoginActivity",
+        "com.google.android.gms.auth.login.LOGIN"),
+    ACCOUNTS(R.string.microg_manage_accounts, "org.microg.gms.accountsettings.ui.LoaderActivity",
+        "com.google.android.gms.accountsettings.action.VIEW_SETTINGS"),
+}
 
 /** The microG screen for the optional user-started download. */
 @Composable
@@ -234,6 +244,7 @@ fun MicroGScreen(onBack: () -> Unit) {
                         version = current.vendingVersion,
                     )
                     if (!downloading) {
+                        MicroGPages(current, enabled = !deleting)
                         Spacer(Modifier.height(16.dp))
                         when {
                             !current.recommended -> {
@@ -376,6 +387,46 @@ fun MicroGScreen(onBack: () -> Unit) {
             onDismiss = { showDelete = false },
         )
     }
+}
+
+@Composable
+private fun MicroGPages(current: MicroGComponents.Installed, enabled: Boolean) {
+    val context = LocalContext.current
+    var message by remember(current) { mutableStateOf<Int?>(null) }
+    Spacer(Modifier.height(16.dp))
+    MicroGSectionLabel(stringResource(R.string.microg_accounts))
+    Text(
+        stringResource(if (current.source == MicroGComponents.Source.PRIVATE)
+            R.string.microg_private_pages else R.string.microg_device_pages),
+        color = HoloDim, fontSize = 13.sp, lineHeight = 19.sp,
+    )
+    for (page in MicroGPage.entries) {
+        Spacer(Modifier.height(8.dp))
+        MicroGActionButton(stringResource(page.label), enabled, Modifier.fillMaxWidth()) {
+            message = null
+            try {
+                if (current.source == MicroGComponents.Source.PRIVATE) {
+                    GuestActivity.start(context, current.gms.absolutePath, context.getString(page.label),
+                        null, page = page)
+                } else {
+                    val active = MicroGComponents.active(context)
+                    if (active?.source != MicroGComponents.Source.DEVICE || active.gms != current.gms) {
+                        message = R.string.microg_page_failed
+                    } else {
+                        context.startActivity(Intent(page.action)
+                            .setClassName(MicroGComponents.GMS.packageName, page.activity))
+                    }
+                }
+            } catch (_: IllegalStateException) {
+                message = R.string.error_app_running
+            } catch (_: android.content.ActivityNotFoundException) {
+                message = R.string.microg_page_failed
+            } catch (_: SecurityException) {
+                message = R.string.microg_page_failed
+            }
+        }
+    }
+    message?.let { Text(stringResource(it), color = HoloText, fontSize = 13.sp) }
 }
 
 @Composable

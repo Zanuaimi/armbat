@@ -249,4 +249,11 @@
     <string name="microg_consent_title">Download microG?</string>
     <string name="microg_consent_text">Armbat will download about %1$s of GmsCore and FakeStore (release %2$s) from github.com/microg/GmsCore over HTTPS, verify their pinned SHA-256 hashes, and store them privately in the container. Both are open-source under Apache License 2.0.</string>
     <string name="download_channel_name">Downloads</string>
+    <string name="microg_accounts">Accounts</string>
+    <string name="microg_open_settings">Open microG Settings</string>
+    <string name="microg_add_account">Add Google Account</string>
+    <string name="microg_manage_accounts">Manage Accounts</string>
+    <string name="microg_private_pages">Experimental. These screens run inside Armbat. Saving accounts and signing in to games are not yet supported.</string>
+    <string name="microg_device_pages">These actions open microG installed on your device.</string>
+    <string name="microg_page_failed">Could not open this microG screen.</string>
 </resources>

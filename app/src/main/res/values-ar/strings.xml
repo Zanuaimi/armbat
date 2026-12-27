@@ -247,4 +247,11 @@
     <string name="microg_consent_title">تنزيل microG؟</string>
     <string name="microg_consent_text">سينزّل Armbat نحو %1$s من GmsCore وFakeStore (الإصدار %2$s) من github.com/microg/GmsCore عبر HTTPS، ويتحقق من تجزئات SHA-256 المثبّتة، ويخزنها بشكل خاص في الحاوية. كلاهما مفتوح المصدر بموجب ترخيص Apache 2.0.</string>
     <string name="download_channel_name">التنزيلات</string>
+    <string name="microg_accounts">الحسابات</string>
+    <string name="microg_open_settings">فتح إعدادات microG</string>
+    <string name="microg_add_account">إضافة حساب Google</string>
+    <string name="microg_manage_accounts">إدارة الحسابات</string>
+    <string name="microg_private_pages">ميزة تجريبية. تعمل هذه الشاشات داخل Armbat. حفظ الحسابات وتسجيل الدخول إلى الألعاب غير مدعومين بعد.</string>
+    <string name="microg_device_pages">تفتح هذه الخيارات تطبيق microG المثبّت على جهازك.</string>
+    <string name="microg_page_failed">تعذّر فتح هذه الشاشة في microG.</string>
 </resources>
