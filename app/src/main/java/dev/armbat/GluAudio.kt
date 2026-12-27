@@ -12,7 +12,7 @@ import kotlin.math.abs
  * Glu primes one silent block and refills from its position listener. With a
  * notification period equal to that block the queue is empty by the time
  * the mixer starts. Keep a refill reserve queued, without changing how many
- * frames the guest produces per callback.
+ * frames the guest produces per second.
  */
 internal object GluAudio {
     private const val TAG = "Armbat"
@@ -38,32 +38,47 @@ internal object GluAudio {
                 original.playbackHeadPosition != 0 || original.notificationMarkerPosition != 0 ||
                 original.audioFormat != AudioFormat.ENCODING_PCM_16BIT ||
                 original.channelCount != 2 || original.sampleRate != 22050) return
-            val period = original.positionNotificationPeriod
-            if (period !in 1..original.sampleRate || field.get(owner) !== original) return
+            val originalPeriod = original.positionNotificationPeriod
+            if (originalPeriod !in 1..original.sampleRate || field.get(owner) !== original) return
             val pcm = field.declaringClass.getDeclaredField("m_PCMBuffer").apply {
                 isAccessible = true
             }
             val buffer = pcm.get(owner) as? ByteArray ?: return
-            if (buffer.size != period * FRAME_BYTES || buffer.any { it != 0.toByte() }) return
+            if (buffer.size != originalPeriod * FRAME_BYTES || buffer.any { it != 0.toByte() }) return
+            // Gun Bros passes this byte count to both its native mixer and
+            // AudioTrack.write. Halve the callback period and payload together.
+            val gunBros = owner.javaClass.name == "com.glu.android.gunbros_free.GunBros"
+            val sizes = if (gunBros && originalPeriod == 1772) {
+                try {
+                    val bytes = field.declaringClass.getDeclaredField("m_PCMBufferSizeInBytes")
+                    val frames = field.declaringClass.getDeclaredField("m_PCMBufferSizeInFrames")
+                    bytes.isAccessible = true
+                    frames.isAccessible = true
+                    if (bytes.getInt(owner) == buffer.size && frames.getInt(owner) == originalPeriod)
+                        bytes to frames else null
+                } catch (_: ReflectiveOperationException) {
+                    null
+                }
+            } else null
+            val period = if (sizes != null) originalPeriod / 2 else originalPeriod
+            val payload = period * FRAME_BYTES
             if (seen.put(original, true) != null) return
 
             // The constructor fixes capacity. Prepare the replacement before
             // publishing it so a short write leaves the guest's track intact.
-            val track = GluTrack(original, buffer.size)
+            val track = GluTrack(original, buffer.size, payload)
             pending = track
-            check(track.bufferSizeInFrames >= period * 2) { "capacity" }
-            // Each notification replaces exactly one period, so the initial
-            // surplus also sets the steady-state lead. Gun Bros uses ~80 ms
-            // periods and needs about 47 ms for late callbacks and mixing.
-            val reserve = if (owner.javaClass.name == "com.glu.android.gunbros_free.GunBros") {
-                minOf(period, (track.sampleRate * GUN_BROS_RESERVE_MS + 999) / 1000)
+            check(track.bufferSizeInFrames >= originalPeriod * 2) { "capacity" }
+            // Keep the same scheduling margin even with shorter refills.
+            val reserve = if (gunBros) {
+                minOf(originalPeriod, (track.sampleRate * GUN_BROS_RESERVE_MS + 999) / 1000)
             } else {
                 period
             }
             val threshold = track.setStartThresholdInFrames(period)
-            check(threshold in 1..(period * 2)) { "threshold=$threshold" }
+            check(threshold in 1..(originalPeriod * 2)) { "threshold=$threshold" }
             // Use the same default callback looper as Glu's original track.
-            track.setPlaybackPositionUpdateListener(Refill(owner, field, pcm))
+            track.setPlaybackPositionUpdateListener(Refill(owner, field, pcm, payload))
             val result = track.setPositionNotificationPeriod(period)
             check(result == AudioTrack.SUCCESS) { "period result=$result" }
 
@@ -80,10 +95,26 @@ internal object GluAudio {
             if (field.get(owner) !== original || pcm.get(owner) !== buffer ||
                 original.state != AudioTrack.STATE_INITIALIZED ||
                 original.playState != AudioTrack.PLAYSTATE_STOPPED ||
-                original.playbackHeadPosition != 0 || original.positionNotificationPeriod != period ||
+                original.playbackHeadPosition != 0 || original.positionNotificationPeriod != originalPeriod ||
                 original.notificationMarkerPosition != 0 || buffer.any { it != 0.toByte() }) return
             seen[track] = true
-            field.set(owner, track)
+            if (sizes == null) {
+                field.set(owner, track)
+            } else {
+                val (bytes, frames) = sizes
+                if (bytes.getInt(owner) != buffer.size || frames.getInt(owner) != originalPeriod) return
+                // Keep the original allocation. Restore the guest's sizes if
+                // publishing the replacement fails.
+                try {
+                    bytes.setInt(owner, payload)
+                    frames.setInt(owner, period)
+                    field.set(owner, track)
+                } catch (failure: Exception) {
+                    bytes.setInt(owner, buffer.size)
+                    frames.setInt(owner, originalPeriod)
+                    throw failure
+                }
+            }
             pending = null
             // Publication succeeded. Cleanup must not roll back the new track.
             try {
@@ -105,8 +136,8 @@ internal object GluAudio {
     // Glu writes one stereo PCM16 period from its listener. Its mixer already
     // clamps overlapping effects, so soften sharp edges before submission.
     // Keep the original bytes intact for the guest and the refill counters.
-    private class GluTrack(original: AudioTrack, bytes: Int) : AudioTrack(
-        original.audioAttributes, original.format, bytes * 2,
+    private class GluTrack(original: AudioTrack, capacityBytes: Int, bytes: Int) : AudioTrack(
+        original.audioAttributes, original.format, capacityBytes * 2,
         AudioTrack.MODE_STREAM, original.audioSessionId
     ) {
         private val output = ByteArray(bytes)
@@ -172,7 +203,8 @@ internal object GluAudio {
     private class Refill(
         private val owner: AudioTrack.OnPlaybackPositionUpdateListener,
         private val field: Field,
-        private val pcm: Field
+        private val pcm: Field,
+        private val payload: Int
     ) : AudioTrack.OnPlaybackPositionUpdateListener {
         private var last = 0L
         private var report = 0L
@@ -204,15 +236,16 @@ internal object GluAudio {
             // Glu leaves the just-submitted stereo PCM16 block in this array.
             // Count samples only, without copying or logging audio data.
             val data = pcm.get(owner) as? ByteArray ?: return
+            if (data.size < payload) return
             var quiet = true
             var i = 0
-            while (i + 1 < data.size) {
+            while (i + 1 < payload) {
                 val sample = (data[i].toInt() and 255) or (data[i + 1].toInt() shl 8)
                 if (sample != 0) quiet = false
                 if (sample >= 32440 || sample <= -32440) near++
                 i += 2
             }
-            samples += data.size / 2
+            samples += payload / 2
             if (quiet) silent++
             calls++
             if (now - report < REPORT_NS || !active(track)) return
