@@ -16,6 +16,15 @@ class MicroGProviderTest {
     )
 
     @Test
+    fun onlyTheSelectedDeviceAuthenticatorCanManageAccounts() {
+        assertTrue(device.ownsAccounts("org.microg.gms"))
+        assertFalse(device.ownsAccounts(null))
+        assertFalse(device.ownsAccounts("com.google.android.gms"))
+        val hosted = device.copy(source = MicroGComponents.Source.PRIVATE)
+        assertFalse(hosted.ownsAccounts(hosted.gmsPackageName))
+    }
+
+    @Test
     fun acceptsTheSameProvider() {
         assertTrue(device.sameProvider(device.copy()))
     }

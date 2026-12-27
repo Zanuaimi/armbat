@@ -253,7 +253,8 @@
     <string name="microg_open_settings">Open microG Settings</string>
     <string name="microg_add_account">Add Google Account</string>
     <string name="microg_manage_accounts">Manage Accounts</string>
-    <string name="microg_no_authenticator">The private microG copy cannot save a Google account. Account actions require device-installed microG registered as the Google account provider.</string>
+    <string name="microg_private_accounts">Private microG cannot save a Google account yet. Device accounts are separate.</string>
+    <string name="microg_no_authenticator">Android has not registered this microG installation as the Google account provider.</string>
     <string name="microg_device_accounts">Android and device microG (%1$s) manage these accounts. This does not sign games in.</string>
     <string name="microg_page_failed">Could not open this microG screen.</string>
 </resources>

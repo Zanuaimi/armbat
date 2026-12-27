@@ -90,6 +90,9 @@ object MicroGComponents {
         val gmsPackageName: String = GMS.packageName,
         val vendingVersion: String? = null,
     ) {
+        fun ownsAccounts(registeredPackage: String?): Boolean =
+            source == Source.DEVICE && gmsPackageName == registeredPackage
+
         fun sameProvider(other: Installed?): Boolean =
             other != null && source == other.source && gmsPackageName == other.gmsPackageName &&
                 gms == other.gms && installedAt == other.installedAt && gmsVersion == other.gmsVersion
@@ -164,19 +167,20 @@ object MicroGComponents {
 
     // Never request accounts or tokens on behalf of a guest. Android and the
     // registered microG authenticator own the account and its sign-in session.
-    internal fun accountProvider(context: Context): Installed? {
+    internal fun canManageAccounts(context: Context, selected: Installed): Boolean {
+        if (selected.source != Source.DEVICE) return false
         val owner = try {
             android.accounts.AccountManager.get(context).authenticatorTypes
                 .singleOrNull { it.type == GOOGLE_ACCOUNT_TYPE }?.packageName
         } catch (_: SecurityException) {
             null
-        } ?: return null
-        return fromDevice(context, owner)
+        }
+        return selected.ownsAccounts(owner)
     }
 
     internal const val GOOGLE_ACCOUNT_TYPE = "com.google"
 
-    private fun fromDevice(context: Context, owner: String? = null): Installed? {
+    private fun fromDevice(context: Context): Installed? {
         val manager = context.packageManager
         val flags = PackageManager.GET_ACTIVITIES or PackageManager.GET_SERVICES or
             PackageManager.GET_RECEIVERS or PackageManager.GET_PROVIDERS
@@ -188,7 +192,6 @@ object MicroGComponents {
             GMS.packageName,
         )
         val gmsPackage = candidates.firstNotNullOfOrNull { name ->
-            if (owner != null && name != owner) return@firstNotNullOfOrNull null
             runCatching { manager.getPackageInfo(name, flags) }.getOrNull()
                 ?.takeIf { isMicroGPackage(it, name) }
         } ?: return null

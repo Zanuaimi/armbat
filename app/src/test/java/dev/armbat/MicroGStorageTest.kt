@@ -30,6 +30,19 @@ class MicroGStorageTest {
     }
 
     @Test
+    fun acceptsNestedFilesButRejectsAnotherGamesDirectory() {
+        val data = game.child(game.root, "databases")
+        assertEquals(File(data, "state.db"), game.child(data, "state.db"))
+        val other = MicroGStorage(files, "com.example.two", service)
+        assertThrows(IllegalArgumentException::class.java) {
+            game.child(other.root, "state.db")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            game.child(File(game.root.path + ".other"), "state.db")
+        }
+    }
+
+    @Test
     fun rejectsEscapingPaths() {
         assertThrows(IllegalArgumentException::class.java) {
             MicroGStorage(files, "../other", service)

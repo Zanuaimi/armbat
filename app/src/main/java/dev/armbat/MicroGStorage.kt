@@ -10,14 +10,19 @@ internal class MicroGStorage(filesDir: File, guest: String, service: String) {
         require(validPackage(guest) && validPackage(service))
     }
 
-    val root = File(filesDir, "microg-runtime/guests/$guest/$service")
+    private val expectedRoot = File(filesDir.canonicalFile, "microg-runtime/guests/$guest/$service")
+    val root: File
+        get() = expectedRoot.also { require(it.canonicalFile == it) }
     private val prefix = "microg.guest:$guest:$service:"
 
     fun preference(name: String): String = prefix + name
 
     fun child(parent: File, name: String): File {
-        val file = File(parent, name).canonicalFile
-        require(file.path.startsWith(parent.canonicalPath + File.separator))
+        val base = parent.canonicalFile
+        val home = root
+        require(base == home || base.path.startsWith(home.path + File.separator))
+        val file = File(base, name).canonicalFile
+        require(file.path.startsWith(base.path + File.separator))
         return file
     }
 
