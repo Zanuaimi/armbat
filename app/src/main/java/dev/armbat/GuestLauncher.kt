@@ -1132,6 +1132,17 @@ class GuestLauncher(
         }
 
         override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean {
+            val playGames = PlayGamesSignIn.service(
+                service.component?.packageName ?: service.`package`,
+                service.component?.className, service.action,
+            )
+            // The provider must create its own sign-in PendingIntent. Its
+            // GamesSignInActivity is private and cannot be started directly.
+            if (playGames && microGTargets(service)) {
+                val selected = MicroGComponents.active(baseContext) ?: return false
+                if (!PlayGamesSignIn.available(baseContext, selected)) return false
+                return bindHostService(service, conn, flags)
+            }
             if (microGTargets(service)) {
                 if (microGRuntime?.bindService(service, conn, flags) == true) return true
                 refuseService("bindService", service)
@@ -1140,28 +1151,30 @@ class GuestLauncher(
             if (guestServices.handles(service)) {
                 return guestServices.bind(service, conn, flags)
             }
-            if (presentOnHost(service)) {
-                var created = false
-                val adapter = synchronized(hostServiceConnections) {
-                    hostServiceConnections[conn] ?: HostServiceConnection(conn).also {
-                        hostServiceConnections[conn] = it
-                        created = true
-                    }
-                }
-                val bound = runCatching {
-                    super.bindService(service, adapter, flags)
-                }.getOrDefault(false)
-                if (!bound && created) {
-                    synchronized(hostServiceConnections) {
-                        if (hostServiceConnections[conn] === adapter) {
-                            hostServiceConnections.remove(conn)
-                        }
-                    }
-                }
-                return bound
-            }
+            if (presentOnHost(service)) return bindHostService(service, conn, flags)
             refuseService("bindService", service)
             return false
+        }
+
+        private fun bindHostService(service: Intent, conn: ServiceConnection, flags: Int): Boolean {
+            var created = false
+            val adapter = synchronized(hostServiceConnections) {
+                hostServiceConnections[conn] ?: HostServiceConnection(conn).also {
+                    hostServiceConnections[conn] = it
+                    created = true
+                }
+            }
+            val bound = runCatching {
+                super.bindService(service, adapter, flags)
+            }.getOrDefault(false)
+            if (!bound && created) {
+                synchronized(hostServiceConnections) {
+                    if (hostServiceConnections[conn] === adapter) {
+                        hostServiceConnections.remove(conn)
+                    }
+                }
+            }
+            return bound
         }
 
         override fun unbindService(conn: ServiceConnection) {
@@ -1870,12 +1883,62 @@ class GuestLauncher(
      */
     private val externalRequests = HashMap<Int, ExternalRequest>()
     private var nextExternalRequestCode = 0x7700
+    private val signIns = SignInRequests<Runnable>()
+    private val signInHandler = Handler(Looper.getMainLooper())
+
+    // Both child activities and Instrumentation can receive the launch.
+    // Bind the reply to the original activity and fragment, never the top
+    // activity at the time Android replies.
+    fun routeSignIn(caller: Activity, who: String?, intent: Intent, code: Int): Boolean {
+        val component = intent.component
+        if (!PlayGamesSignIn.activity(component?.packageName ?: intent.`package`,
+                component?.className, intent.action)) return false
+        val current = session ?: return false
+        val selected = MicroGComponents.active(host) ?: return false
+        if (code < 0) return true
+        val request = ExternalRequest(caller, who, code)
+        fun cancel() {
+            signInHandler.post {
+                if (session === current && current.stack.any { it.activity === caller && !it.destroyed }) {
+                    deliverExternal(request, Activity.RESULT_CANCELED, null)
+                }
+            }
+        }
+        if (component?.className == PlayGamesSignIn.GAMES ||
+            !PlayGamesSignIn.available(host, selected) ||
+            intent.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0) {
+            cancel()
+            return true
+        }
+
+        val hostCode = allocateExternalRequestCode()
+        val timeout = Runnable {
+            if (signIns.expire(hostCode)) {
+                externalRequests.remove(hostCode)
+                cancel()
+            }
+        }
+        externalRequests[hostCode] = request
+        signIns.add(hostCode, timeout)
+        try {
+            // Keep the guest's configuration intact. Only the provider can
+            // validate the caller and grant a successful sign-in.
+            val auth = Intent(intent).setClassName(selected.gmsPackageName, PlayGamesSignIn.AUTH)
+            host.startActivityForResult(auth, hostCode)
+            signInHandler.postDelayed(timeout, 180_000L)
+        } catch (_: RuntimeException) {
+            signIns.finish(hostCode)
+            externalRequests.remove(hostCode)
+            cancel()
+        }
+        return true
+    }
 
     private fun allocateExternalRequestCode(): Int {
         while (true) {
             val code = nextExternalRequestCode
             nextExternalRequestCode = if (code >= 0xfffe) 0x7700 else code + 1
-            if (!externalRequests.containsKey(code)) {
+            if (code !in externalRequests && code !in signIns) {
                 return code
             }
         }
@@ -2020,6 +2083,10 @@ class GuestLauncher(
             requestCode: Int,
             options: android.os.Bundle?,
         ): Instrumentation.ActivityResult? {
+            val caller = target as? Activity ?: who as? Activity
+            if (caller != null && routeSignIn(caller, target as? String, intent, requestCode)) {
+                return null
+            }
             if (startGuestActivity(intent, requestCode)) {
                 return null
             }
@@ -3427,6 +3494,9 @@ class GuestLauncher(
      * androidx).
      */
     fun onHostActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        if (signIns.consumeLateResult(requestCode)) return true
+        val timeout = signIns.finish(requestCode)
+        if (timeout != null) signInHandler.removeCallbacks(timeout)
         val request = externalRequests.remove(requestCode)
         if (request == null) {
             // A request that left through the platform's own instrumentation
@@ -3441,6 +3511,18 @@ class GuestLauncher(
             }
             return false
         }
+        if (timeout != null) {
+            val current = session ?: return true
+            if (current.stack.none { it.activity === request.activity && !it.destroyed }) return true
+            if (resultCode == Activity.RESULT_OK && data == null) {
+                return deliverExternal(request, Activity.RESULT_CANCELED, null)
+            }
+            data?.setExtrasClassLoader(current.prepared.loader)
+        }
+        return deliverExternal(request, resultCode, data)
+    }
+
+    private fun deliverExternal(request: ExternalRequest, resultCode: Int, data: Intent?): Boolean {
         val activity = request.activity ?: return true
         if (request.who != null) {
             val delivered = GuestNatives.dispatchActivityResult(
@@ -3838,6 +3920,9 @@ class GuestLauncher(
     }
 
     fun destroy() {
+        signInHandler.removeCallbacksAndMessages(null)
+        signIns.clear()
+        externalRequests.clear()
         displayListener?.let { listener ->
             runCatching {
                 val displays = host.getSystemService(DisplayManager::class.java)

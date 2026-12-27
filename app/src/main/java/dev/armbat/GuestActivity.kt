@@ -380,6 +380,7 @@ class GuestActivity : ComponentActivity() {
 
     @Suppress("DEPRECATION")
     override fun startActivityFromChild(child: Activity, intent: Intent, requestCode: Int) {
+        if (guest.routeSignIn(child, null, intent, requestCode)) return
         if (guest.startGuestActivity(intent, requestCode)) {
             return
         }
@@ -393,6 +394,7 @@ class GuestActivity : ComponentActivity() {
         requestCode: Int,
         options: Bundle?,
     ) {
+        if (guest.routeSignIn(child, null, intent, requestCode)) return
         if (guest.startGuestActivity(intent, requestCode)) {
             return
         }
