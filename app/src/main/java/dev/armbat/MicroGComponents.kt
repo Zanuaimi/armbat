@@ -162,7 +162,21 @@ object MicroGComponents {
     private fun normalizeVersion(version: String): String =
         version.trim().removePrefix("v").removePrefix("V")
 
-    private fun fromDevice(context: Context): Installed? {
+    // Never request accounts or tokens on behalf of a guest. Android and the
+    // registered microG authenticator own the account and its sign-in session.
+    internal fun accountProvider(context: Context): Installed? {
+        val owner = try {
+            android.accounts.AccountManager.get(context).authenticatorTypes
+                .singleOrNull { it.type == GOOGLE_ACCOUNT_TYPE }?.packageName
+        } catch (_: SecurityException) {
+            null
+        } ?: return null
+        return fromDevice(context, owner)
+    }
+
+    internal const val GOOGLE_ACCOUNT_TYPE = "com.google"
+
+    private fun fromDevice(context: Context, owner: String? = null): Installed? {
         val manager = context.packageManager
         val flags = PackageManager.GET_ACTIVITIES or PackageManager.GET_SERVICES or
             PackageManager.GET_RECEIVERS or PackageManager.GET_PROVIDERS
@@ -174,6 +188,7 @@ object MicroGComponents {
             GMS.packageName,
         )
         val gmsPackage = candidates.firstNotNullOfOrNull { name ->
+            if (owner != null && name != owner) return@firstNotNullOfOrNull null
             runCatching { manager.getPackageInfo(name, flags) }.getOrNull()
                 ?.takeIf { isMicroGPackage(it, name) }
         } ?: return null

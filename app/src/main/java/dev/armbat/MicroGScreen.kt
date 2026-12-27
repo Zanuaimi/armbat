@@ -1,6 +1,7 @@
 package dev.armbat
 
 import android.content.Intent
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -41,8 +42,7 @@ import java.util.Locale
 // Only exported GmsCore entry points can be requested by the standalone host.
 enum class MicroGPage(val label: Int, val activity: String, val action: String) {
     SETTINGS(R.string.microg_open_settings, "org.microg.gms.ui.MainSettingsActivity", Intent.ACTION_MAIN),
-    LOGIN(R.string.microg_add_account, "org.microg.gms.auth.login.LoginActivity",
-        "com.google.android.gms.auth.login.LOGIN"),
+    LOGIN(R.string.microg_add_account, "", Settings.ACTION_ADD_ACCOUNT),
     ACCOUNTS(R.string.microg_manage_accounts, "org.microg.gms.accountsettings.ui.LoaderActivity",
         "com.google.android.gms.accountsettings.action.VIEW_SETTINGS"),
 }
@@ -393,33 +393,55 @@ fun MicroGScreen(onBack: () -> Unit) {
 private fun MicroGPages(current: MicroGComponents.Installed, enabled: Boolean) {
     val context = LocalContext.current
     var message by remember(current) { mutableStateOf<Int?>(null) }
+    val focused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    val provider = remember(current, focused) { MicroGComponents.accountProvider(context) }
     Spacer(Modifier.height(16.dp))
     MicroGSectionLabel(stringResource(R.string.microg_accounts))
-    Text(
-        stringResource(if (current.source == MicroGComponents.Source.PRIVATE)
-            R.string.microg_private_pages else R.string.microg_device_pages),
-        color = HoloDim, fontSize = 13.sp, lineHeight = 19.sp,
-    )
     for (page in MicroGPage.entries) {
+        if (page == MicroGPage.LOGIN) {
+            Spacer(Modifier.height(12.dp))
+            Text(
+                if (provider == null) stringResource(R.string.microg_no_authenticator)
+                else stringResource(R.string.microg_device_accounts, provider.gmsPackageName),
+                color = HoloDim, fontSize = 13.sp, lineHeight = 19.sp,
+            )
+        }
+        val settings = page == MicroGPage.SETTINGS
         Spacer(Modifier.height(8.dp))
-        MicroGActionButton(stringResource(page.label), enabled, Modifier.fillMaxWidth()) {
+        MicroGActionButton(stringResource(page.label), enabled && (settings || provider != null),
+            Modifier.fillMaxWidth()) {
             message = null
             // The user may have replaced or removed microG while this page
             // was in the background. Never switch account providers silently.
             val active = MicroGComponents.active(context)
-            if (!current.sameProvider(active)) {
+            if (!current.sameProvider(active) || (!settings &&
+                    provider?.sameProvider(MicroGComponents.accountProvider(context)) != true)) {
                 message = R.string.microg_page_failed
                 return@MicroGActionButton
             }
             try {
-                when (current.source) {
-                    MicroGComponents.Source.PRIVATE -> GuestActivity.start(
-                        context, current.gms.absolutePath, context.getString(page.label),
-                        iconPath = null, page = page,
-                    )
-                    MicroGComponents.Source.DEVICE -> context.startActivity(
-                        Intent(page.action).setClassName(current.gmsPackageName, page.activity),
-                    )
+                when {
+                    page == MicroGPage.LOGIN -> {
+                        val add = Intent(page.action).putExtra(
+                            Settings.EXTRA_ACCOUNT_TYPES, arrayOf(MicroGComponents.GOOGLE_ACCOUNT_TYPE),
+                        )
+                        val system = context.packageManager.resolveActivity(
+                            add, android.content.pm.PackageManager.MATCH_SYSTEM_ONLY,
+                        )?.activityInfo
+                        if (system == null) {
+                            message = R.string.microg_page_failed
+                        } else {
+                            context.startActivity(add.setClassName(system.packageName, system.name))
+                        }
+                    }
+                    settings && current.source == MicroGComponents.Source.PRIVATE ->
+                        GuestActivity.start(context, current.gms.absolutePath,
+                            context.getString(page.label), iconPath = null, page = page)
+                    else -> {
+                        val target = if (settings) current else provider ?: return@MicroGActionButton
+                        context.startActivity(Intent(page.action)
+                            .setClassName(target.gmsPackageName, page.activity))
+                    }
                 }
             } catch (_: IllegalStateException) {
                 message = R.string.error_app_running

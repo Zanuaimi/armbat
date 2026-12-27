@@ -393,7 +393,7 @@ class GuestLauncher(
          * the platform would answer both from the container's manifest.
          */
         private val microGPackages: MicroGPackages? by lazy {
-            MicroGPackages.create(baseContext, baseContext.packageManager, baseContext.packageName)
+            MicroGPackages.create(baseContext, baseContext.packageManager, baseContext.packageName, guestPackage)
         }
 
         private val guestPackageManager: GuestPackageManager by lazy {
@@ -4385,6 +4385,7 @@ class GuestLauncher(
         ) ?: return null
         val activities = archive.activities ?: return null
         if (page != null) {
+            if (page != MicroGPage.SETTINGS) return null
             val installed = MicroGComponents.active(host) ?: return null
             if (installed.source != MicroGComponents.Source.PRIVATE ||
                 installed.gms.absolutePath != apkPath ||

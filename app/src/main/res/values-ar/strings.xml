@@ -251,7 +251,7 @@
     <string name="microg_open_settings">فتح إعدادات microG</string>
     <string name="microg_add_account">إضافة حساب Google</string>
     <string name="microg_manage_accounts">إدارة الحسابات</string>
-    <string name="microg_private_pages">ميزة تجريبية. تعمل هذه الشاشات داخل Armbat. حفظ الحسابات وتسجيل الدخول إلى الألعاب غير مدعومين بعد.</string>
-    <string name="microg_device_pages">تفتح هذه الخيارات تطبيق microG المثبّت على جهازك.</string>
+    <string name="microg_no_authenticator">لا يمكن للنسخة الخاصة من microG حفظ حساب Google. تتطلب إدارة الحسابات نسخة microG مسجّلة لدى Android لإدارة حسابات Google.</string>
+    <string name="microg_device_accounts">يدير microG على الجهاز (%1$s) الحسابات عبر Android. لا تتم مشاركة تسجيل الدخول مع الألعاب.</string>
     <string name="microg_page_failed">تعذّر فتح هذه الشاشة في microG.</string>
 </resources>

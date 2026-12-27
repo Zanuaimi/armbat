@@ -253,7 +253,7 @@
     <string name="microg_open_settings">Open microG Settings</string>
     <string name="microg_add_account">Add Google Account</string>
     <string name="microg_manage_accounts">Manage Accounts</string>
-    <string name="microg_private_pages">Experimental. These screens run inside Armbat. Saving accounts and signing in to games are not yet supported.</string>
-    <string name="microg_device_pages">These actions open microG installed on your device.</string>
+    <string name="microg_no_authenticator">The private microG copy cannot save a Google account. Account actions require device-installed microG registered as the Google account provider.</string>
+    <string name="microg_device_accounts">Android and device microG (%1$s) manage these accounts. This does not sign games in.</string>
     <string name="microg_page_failed">Could not open this microG screen.</string>
 </resources>

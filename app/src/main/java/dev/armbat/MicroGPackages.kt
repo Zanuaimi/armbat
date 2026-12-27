@@ -34,6 +34,7 @@ class MicroGPackages private constructor(
         val apkPath: String,
         val resources: Resources?,
         private val hostIdentity: ApplicationInfo,
+        val storage: MicroGStorage,
     ) {
         val application: (Int) -> ApplicationInfo = { flags ->
             val archived = runCatching {
@@ -44,7 +45,7 @@ class MicroGPackages private constructor(
                 hostIdentity,
                 apkPath,
                 null,
-                hostIdentity.dataDir,
+                storage.root.absolutePath,
                 (flags and PackageManager.GET_META_DATA) != 0,
             )
         }
@@ -82,6 +83,8 @@ class MicroGPackages private constructor(
     val packageNames: Set<String> get() = archives.keys
 
     fun has(packageName: String?): Boolean = packageName != null && archives.containsKey(packageName)
+
+    internal fun storage(packageName: String): MicroGStorage = requireArchive(packageName).storage
 
     fun apkPath(packageName: String): String = requireArchive(packageName).apkPath
 
@@ -237,7 +240,8 @@ class MicroGPackages private constructor(
         archives[packageName] ?: error("No microG archive for $packageName")
 
     companion object {
-        fun create(context: Context, base: PackageManager, hostPackage: String): MicroGPackages? {
+        fun create(context: Context, base: PackageManager, hostPackage: String, guest: String): MicroGPackages? {
+            if (!MicroGStorage.validPackage(guest)) return null
             val installed = MicroGComponents.active(context) ?: return null
             val hostIdentity = runCatching {
                 base.getApplicationInfo(hostPackage, 0)
@@ -261,6 +265,7 @@ class MicroGPackages private constructor(
                     file.absolutePath,
                     resources,
                     hostIdentity,
+                    MicroGStorage(context.filesDir, guest, asset.packageName),
                 )
             }
             return MicroGPackages(hostPackage, base, hostIdentity, map)
