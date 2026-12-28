@@ -297,6 +297,7 @@ class GuestLauncher(
         private val guestLibraryDir: String?,
         private val guestToken: IBinder?,
         private val guestPackage: String,
+        val microGSettings: Boolean,
         private val startGuest: (Intent) -> Boolean,
     ) : ContextWrapper(base) {
         private var guestTheme: Resources.Theme? = null
@@ -395,7 +396,7 @@ class GuestLauncher(
         private val microGPackages: MicroGPackages? by lazy {
             // Settings runs GmsCore as the guest. Its own providers and
             // services must use that application's loader and context.
-            if (guestPackage == MicroGComponents.GMS.packageName) null
+            if (microGSettings) null
             else MicroGPackages.create(baseContext, baseContext.packageManager, baseContext.packageName, guestPackage)
         }
 
@@ -669,7 +670,10 @@ class GuestLauncher(
          * inflated with the archive's resources instead of the container's.
          */
         private val guestInflater: android.view.LayoutInflater by lazy {
-            android.view.LayoutInflater.from(baseContext).cloneInContext(this)
+            // A clone retains its source activity's factories. Let GmsCore's
+            // AppCompatActivity install its own FragmentContainerView factory.
+            val source = if (microGSettings) baseContext.applicationContext else baseContext
+            android.view.LayoutInflater.from(source).cloneInContext(this)
         }
 
         /**
@@ -2504,6 +2508,7 @@ class GuestLauncher(
             prepared.libraryDir,
             hostToken,
             prepared.packageName,
+            microGSettings = page == MicroGPage.SETTINGS,
             startGuest = { startGuestActivity(it, -1) },
         )
         // The archive's own libraries are mapped here and not on the thread that
@@ -3046,7 +3051,9 @@ class GuestLauncher(
         // are off by its height. The platform's own NoTitleBar style is applied
         // last, after the archive's theme, so no theme of an archive can put the
         // bar back.
-        context.theme.applyStyle(android.R.style.Theme_NoTitleBar, true)
+        if (!context.microGSettings) {
+            context.theme.applyStyle(android.R.style.Theme_NoTitleBar, true)
+        }
         attachBaseContext(activity, context)
         attachFragments(activity)
         field(activity, "mResources", prepared.resources)
