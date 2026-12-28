@@ -265,6 +265,7 @@ class MicroGRuntime private constructor(
     ) : ContextWrapper(base) {
 
         private val storage = packages.storage(owner.packageName)
+        private val restrictedAccounts by lazy { PrivateMicroGAccounts.restricted(this) }
 
         private fun dir(name: String): File =
             storage.child(storage.root, name).apply { mkdirs() }
@@ -417,6 +418,7 @@ class MicroGRuntime private constructor(
         override fun getSystemService(name: String): Any? {
             // PackageUtils identifies callers by running processes; the virtual
             // package answers through the package manager instead.
+            if (name == Context.ACCOUNT_SERVICE && packages.privateInstall) return restrictedAccounts
             if (name == Context.ACTIVITY_SERVICE) return null
             return super.getSystemService(name)
         }

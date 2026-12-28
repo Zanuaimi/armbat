@@ -110,6 +110,18 @@ internal object PrivateMicroGAccounts {
                 "setUserData" -> update("data:${args[1]}", args[2] as? String)
                 "setAuthToken" -> update("token:${args[1]}", args[2] as? String)
                 "setPassword" -> update("secret", args[1] as? String)
+                "removeAccountAsUser", "removeAccount" -> {
+                    // LoginActivity reauthenticates by removing the old record
+                    // asynchronously before saving the provider's new session.
+                    val target = args[1] as? Account
+                    val removed = target?.type == TYPE && records.remove(target.name) != null
+                    if (removed) save()
+                    val result = Bundle().apply { putBoolean(AccountManager.KEY_BOOLEAN_RESULT, removed) }
+                    val callback = Class.forName("android.accounts.IAccountManagerResponse")
+                        .getMethod("onResult", Bundle::class.java)
+                    callback.invoke(args[0], result)
+                    null
+                }
                 "clearPassword", "removeAccountExplicitly" -> {
                     if (name == null || row == null) return false
                     records.remove(name)
@@ -136,8 +148,14 @@ internal object PrivateMicroGAccounts {
 
     // Construct an independent facade. Replacing the cached system service
     // would also change the account manager seen by unrelated activities.
-    fun create(context: Context, host: Context): AccountManager {
-        val vault = Vault(file(host))
+    fun create(context: Context, host: Context): AccountManager =
+        manager(context, Vault(file(host)))
+
+    // A service loaded on behalf of a game has no account grant. It must
+    // never fall through to the device AccountManager or open the UI vault.
+    fun restricted(context: Context): AccountManager = manager(context, null)
+
+    private fun manager(context: Context, vault: Vault?): AccountManager {
         val service = Class.forName("android.accounts.IAccountManager")
         val proxy = Proxy.newProxyInstance(service.classLoader, arrayOf(service)) { self, method, args ->
             when (method.name) {
@@ -145,7 +163,18 @@ internal object PrivateMicroGAccounts {
                 "hashCode" -> System.identityHashCode(self)
                 "toString" -> "PrivateMicroGAccounts"
                 "asBinder" -> null
-                else -> vault.call(method.name, args ?: emptyArray())
+                else -> if (vault != null) vault.call(method.name, args ?: emptyArray())
+                else when (method.name) {
+                    "getAccounts", "getAccountsAsUser", "getAccountsForPackage",
+                    "getAccountsByTypeForPackage" -> emptyArray<Account>()
+                    "getAuthenticatorTypes" -> emptyArray<android.accounts.AuthenticatorDescription>()
+                    "getPassword", "getUserData", "peekAuthToken",
+                    "registerAccountListener", "unregisterAccountListener" -> null
+                    "getAccountVisibility" -> AccountManager.VISIBILITY_NOT_VISIBLE
+                    "setAccountVisibility", "addAccountExplicitly", "addAccountExplicitlyWithVisibility",
+                    "removeAccountExplicitly" -> false
+                    else -> throw SecurityException("No private account grant")
+                }
             }
         }
         return AccountManager::class.java.getDeclaredConstructor(Context::class.java, service)
