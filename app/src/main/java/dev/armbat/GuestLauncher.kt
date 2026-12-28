@@ -449,6 +449,7 @@ class GuestLauncher(
          * Host bindings registered through [HostServiceConnection], keyed by
          * the guest connection they forward to.
          */
+        private val unavailableGames = UnavailableGamesBindings()
         private val hostServiceConnections =
             ConcurrentHashMap<ServiceConnection, HostServiceConnection>()
 
@@ -464,6 +465,7 @@ class GuestLauncher(
             if (microGRuntimeDelegate.isInitialized()) {
                 microGRuntimeDelegate.value?.destroy()
             }
+            unavailableGames.clear()
             guestServicesHosted?.destroyAll()
         }
 
@@ -1148,6 +1150,9 @@ class GuestLauncher(
             if (playGames && microGTargets(service)) {
                 val selected = MicroGComponents.active(baseContext) ?: return false
                 if (!PlayGamesSignIn.available(baseContext, selected)) {
+                    if (selected.source == MicroGComponents.Source.PRIVATE) {
+                        return unavailableGames.bind(service, conn)
+                    }
                     ArmbatLog.i(TAG, "Play Games bind declined: no compatible device microG provider")
                     return false
                 }
@@ -1193,6 +1198,7 @@ class GuestLauncher(
         }
 
         override fun unbindService(conn: ServiceConnection) {
+            if (unavailableGames.unbind(conn)) return
             if (microGRuntimeDelegate.isInitialized() &&
                 microGRuntimeDelegate.value?.unbindService(conn) == true
             ) {
