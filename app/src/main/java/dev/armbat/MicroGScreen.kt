@@ -402,7 +402,7 @@ private fun MicroGPages(current: MicroGComponents.Installed, enabled: Boolean) {
     var message by remember(current) { mutableStateOf<Int?>(null) }
     val focused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
     val accounts = remember(current, focused) {
-        MicroGComponents.deviceAccounts(context)
+        MicroGComponents.deviceAccounts(context, current)
     }
     Spacer(Modifier.height(16.dp))
     MicroGSectionLabel(stringResource(R.string.microg_accounts))
@@ -418,9 +418,9 @@ private fun MicroGPages(current: MicroGComponents.Installed, enabled: Boolean) {
                 },
                 color = HoloDim, fontSize = 13.sp, lineHeight = 19.sp,
             )
-            if (accounts == null) break
         }
         val settings = page == MicroGPage.SETTINGS
+        if (!settings && accounts == null) continue
         Spacer(Modifier.height(8.dp))
         MicroGActionButton(stringResource(page.label), enabled,
             Modifier.fillMaxWidth()) {
@@ -429,7 +429,7 @@ private fun MicroGPages(current: MicroGComponents.Installed, enabled: Boolean) {
             // was in the background. Never switch account providers silently.
             val active = MicroGComponents.active(context)
             if (!current.sameProvider(active) ||
-                (!settings && accounts?.sameProvider(MicroGComponents.deviceAccounts(context)) != true)
+                (!settings && accounts?.sameProvider(MicroGComponents.deviceAccounts(context, current)) != true)
             ) {
                 message = R.string.microg_page_failed
                 return@MicroGActionButton

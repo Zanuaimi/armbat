@@ -297,10 +297,10 @@ class GuestActivity : ComponentActivity() {
             setOnClickListener { finish() }
         }
         setContentView(view)
-        if (intent.hasExtra(EXTRA_MICROG_PAGE) && intent.getStringExtra(EXTRA_MICROG_PAGE) != null) {
+        if (intent.getStringExtra(EXTRA_MICROG_PAGE) != null) {
             // Only the host error view is visible now. Leave guest screens secure.
             view.post {
-                if (view.isAttachedToWindow && !guest.isRunning()) {
+                if (view.isAttachedToWindow && !isFinishing) {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 }
             }

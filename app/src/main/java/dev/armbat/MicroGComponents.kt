@@ -90,6 +90,11 @@ object MicroGComponents {
         val gmsPackageName: String = GMS.packageName,
         val vendingVersion: String? = null,
     ) {
+        // A private copy has no authenticator. Only a separately labelled
+        // device provider can offer account actions alongside it.
+        fun acceptsAccountProvider(device: Installed): Boolean =
+            device.source == Source.DEVICE && (source == Source.PRIVATE || sameProvider(device))
+
         fun ownsAccounts(registeredPackage: String?): Boolean =
             source == Source.DEVICE && gmsPackageName == registeredPackage
 
@@ -185,9 +190,9 @@ object MicroGComponents {
 
     // A private copy takes precedence for games, but it must not conceal
     // a separately installed microG account provider in the settings UI.
-    internal fun deviceAccounts(context: Context): Installed? {
+    internal fun deviceAccounts(context: Context, selected: Installed): Installed? {
         val owner = accountOwner(context) ?: return null
-        return fromDevice(context, owner)
+        return fromDevice(context, owner)?.takeIf { selected.acceptsAccountProvider(it) }
     }
 
     private fun fromDevice(context: Context, owner: String? = null): Installed? {

@@ -25,6 +25,15 @@ class MicroGProviderTest {
     }
 
     @Test
+    fun privateSettingsCanShowASeparateDeviceProviderWithoutSwitchingDeviceVariants() {
+        val hosted = device.copy(source = MicroGComponents.Source.PRIVATE)
+        assertTrue(hosted.acceptsAccountProvider(device))
+        assertFalse(hosted.acceptsAccountProvider(hosted))
+        assertTrue(device.acceptsAccountProvider(device.copy()))
+        assertFalse(device.acceptsAccountProvider(device.copy(gmsPackageName = "com.google.android.gms")))
+    }
+
+    @Test
     fun acceptsTheSameProvider() {
         assertTrue(device.sameProvider(device.copy()))
     }
