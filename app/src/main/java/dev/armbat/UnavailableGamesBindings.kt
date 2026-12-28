@@ -17,7 +17,7 @@ import java.util.IdentityHashMap
  */
 internal class UnavailableGamesBindings {
     private val main = Handler(Looper.getMainLooper())
-    private val connections = IdentityHashMap<ServiceConnection, Binder>()
+    private val connections = GamesConnections<ServiceConnection, Binder>()
 
     fun bind(intent: Intent, connection: ServiceConnection): Boolean {
         val name = intent.component ?: ComponentName(
@@ -36,7 +36,7 @@ internal class UnavailableGamesBindings {
                 val callback = data.readStrongBinder() ?: return false
                 val token = this
                 main.post {
-                    if (active(connection, token)) {
+                    if (connections.active(connection, token)) {
                         runCatching { reportUnavailable(callback) }.onFailure {
                             ArmbatLog.w("Armbat", "Play Games failure callback rejected: ${it.javaClass.simpleName}")
                         }
@@ -46,17 +46,14 @@ internal class UnavailableGamesBindings {
                 return true
             }
         }
-        synchronized(connections) {
-            if (connections.containsKey(connection)) return true
-            connections[connection] = broker
-        }
+        if (!connections.add(connection, broker)) return true
         main.post {
-            if (active(connection, broker)) {
+            if (connections.active(connection, broker)) {
                 ArmbatLog.i("Armbat", "Play Games: private authenticator unavailable")
                 try {
                     connection.onServiceConnected(name, broker)
                 } catch (error: RuntimeException) {
-                    unbind(connection)
+                    connections.remove(connection, broker)
                     ArmbatLog.w("Armbat", "Play Games connection rejected: ${error.javaClass.simpleName}")
                 }
             }
@@ -64,13 +61,9 @@ internal class UnavailableGamesBindings {
         return true
     }
 
-    private fun active(connection: ServiceConnection, broker: Binder): Boolean =
-        synchronized(connections) { connections[connection] === broker }
+    fun unbind(connection: ServiceConnection): Boolean = connections.remove(connection)
 
-    fun unbind(connection: ServiceConnection): Boolean =
-        synchronized(connections) { connections.remove(connection) != null }
-
-    fun clear() = synchronized(connections) { connections.clear() }
+    fun clear() = connections.clear()
 
     private fun reportUnavailable(callback: IBinder) {
         val request = Parcel.obtain()
@@ -96,4 +89,29 @@ internal class UnavailableGamesBindings {
         const val GET_SERVICE = IBinder.FIRST_CALL_TRANSACTION + 45
         const val API_UNAVAILABLE = 16
     }
+}
+
+// A guest can reuse the same ServiceConnection while an old callback is
+// queued. Only the current binder may deliver a result or undo a failed bind.
+internal class GamesConnections<C : Any, B : Any> {
+    private val bindings = IdentityHashMap<C, B>()
+
+    @Synchronized
+    fun add(connection: C, binder: B): Boolean {
+        if (bindings.containsKey(connection)) return false
+        bindings[connection] = binder
+        return true
+    }
+
+    @Synchronized
+    fun active(connection: C, binder: B): Boolean = bindings[connection] === binder
+
+    @Synchronized
+    fun remove(connection: C, expected: B? = null): Boolean {
+        if (expected != null && bindings[connection] !== expected) return false
+        return bindings.remove(connection) != null
+    }
+
+    @Synchronized
+    fun clear() = bindings.clear()
 }

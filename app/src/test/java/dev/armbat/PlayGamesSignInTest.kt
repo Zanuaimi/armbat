@@ -10,6 +10,25 @@ class PlayGamesSignInTest {
     private val gms = PlayGamesSignIn.PACKAGE
 
     @Test
+    fun queuedFailureCannotReachOrRemoveAReboundConnection() {
+        val bindings = GamesConnections<Any, Any>()
+        val connection = Any()
+        val first = Any()
+        val second = Any()
+        assertTrue(bindings.add(connection, first))
+        assertFalse(bindings.add(connection, second))
+        assertTrue(bindings.active(connection, first))
+        assertTrue(bindings.remove(connection))
+        assertTrue(bindings.add(connection, second))
+        assertFalse(bindings.active(connection, first))
+        assertFalse(bindings.remove(connection, first))
+        assertTrue(bindings.active(connection, second))
+        bindings.clear()
+        assertFalse(bindings.active(connection, second))
+        assertFalse(bindings.remove(connection))
+    }
+
+    @Test
     fun onlyRoutesProviderSignInScreens() {
         val action = PlayGamesSignIn.SIGN_IN
         assertTrue(PlayGamesSignIn.activity(gms, null, action))

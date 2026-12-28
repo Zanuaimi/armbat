@@ -444,12 +444,12 @@ class GuestLauncher(
          * part of the guest world, not of the container.
          */
         private var guestServicesHosted: GuestServices? = null
+        private val unavailableGames = UnavailableGamesBindings()
 
         /**
          * Host bindings registered through [HostServiceConnection], keyed by
          * the guest connection they forward to.
          */
-        private val unavailableGames = UnavailableGamesBindings()
         private val hostServiceConnections =
             ConcurrentHashMap<ServiceConnection, HostServiceConnection>()
 
