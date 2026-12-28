@@ -15,7 +15,8 @@ import java.util.IdentityHashMap
  * available. Complete the broker request without opening a device account
  * or reading the request's account, scopes or other parameters.
  */
-internal class UnavailableGamesBindings {
+internal class UnavailableGamesBindings(guestPackage: String) {
+    private val failure = gamesUnavailableStatus(guestPackage)
     private val main = Handler(Looper.getMainLooper())
     private val connections = GamesConnections<ServiceConnection, Binder>()
 
@@ -72,12 +73,12 @@ internal class UnavailableGamesBindings {
         val reply = Parcel.obtain()
         try {
             request.writeInterfaceToken("com.google.android.gms.common.internal.IGmsCallbacks")
-            request.writeInt(API_UNAVAILABLE)
+            request.writeInt(failure)
             request.writeStrongBinder(null)
             request.writeInt(0) // No resolution Bundle.
             check(callback.transact(IBinder.FIRST_CALL_TRANSACTION, request, reply, 0))
             reply.readException()
-            ArmbatLog.i("Armbat", "Play Games: delivered API_UNAVAILABLE")
+            ArmbatLog.i("Armbat", "Play Games: delivered failure status=$failure")
         } finally {
             reply.recycle()
             request.recycle()
@@ -89,7 +90,6 @@ internal class UnavailableGamesBindings {
         // IGmsServiceBroker.aidl assigns offsets 8 and 45 to these methods.
         const val GET_GAMES = IBinder.FIRST_CALL_TRANSACTION + 8
         const val GET_SERVICE = IBinder.FIRST_CALL_TRANSACTION + 45
-        const val API_UNAVAILABLE = 16
     }
 }
 
@@ -120,3 +120,8 @@ internal class GamesConnections<C : Any, B : Any> {
     @Synchronized
     fun clear() = bindings.clear()
 }
+
+// Tons of Guns passes the broker status to its old getErrorDialog(), which
+// throws on API_UNAVAILABLE. Use its unsupported-services dialog instead.
+internal fun gamesUnavailableStatus(guestPackage: String): Int =
+    if (guestPackage == "com.glu.tonsguns") 9 /* SERVICE_INVALID */ else 16 /* API_UNAVAILABLE */

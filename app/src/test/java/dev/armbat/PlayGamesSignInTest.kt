@@ -10,6 +10,13 @@ class PlayGamesSignInTest {
     private val gms = PlayGamesSignIn.PACKAGE
 
     @Test
+    fun onlyTonsOfGunsUsesLegacyServiceError() {
+        assertEquals(9, gamesUnavailableStatus("com.glu.tonsguns"))
+        assertEquals(16, gamesUnavailableStatus("com.glu.tonsguns.other"))
+        assertEquals(16, gamesUnavailableStatus("game.example"))
+    }
+
+    @Test
     fun queuedFailureCannotReachOrRemoveAReboundConnection() {
         val bindings = GamesConnections<Any, Any>()
         val connection = Any()
