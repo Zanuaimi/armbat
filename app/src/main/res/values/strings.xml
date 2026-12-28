@@ -260,4 +260,5 @@
     <string name="microg_device_accounts">Android and device microG (%1$s) manage these accounts. This does not sign games in.</string>
     <string name="microg_page_failed">Could not open this microG screen.</string>
     <string name="play_games_sign_in_unavailable">Google Play Games sign-in is unavailable.</string>
+    <string name="microg_games_consent">Private Play Games • %1$s\nShare one account name for this session? Use a secondary account only. Games share ARMBat’s Android identity.</string>
 </resources>

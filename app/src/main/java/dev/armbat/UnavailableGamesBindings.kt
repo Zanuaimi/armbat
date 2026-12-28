@@ -109,6 +109,9 @@ internal class GamesConnections<C : Any, B : Any> {
     fun contains(connection: C): Boolean = bindings.containsKey(connection)
 
     @Synchronized
+    fun take(connection: C): B? = bindings.remove(connection)
+
+    @Synchronized
     fun active(connection: C, binder: B): Boolean = bindings[connection] === binder
 
     @Synchronized

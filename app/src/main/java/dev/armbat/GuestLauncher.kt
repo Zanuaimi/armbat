@@ -477,6 +477,9 @@ class GuestLauncher(
          */
         private var guestServicesHosted: GuestServices? = null
         private val unavailableGames = UnavailableGamesBindings(guestPackage)
+        private val privateGames by lazy {
+            PrivateGamesBindings(baseContext as Activity, guestPackage, unavailableGames) { microGRuntime }
+        }
 
         /**
          * Host bindings registered through [HostServiceConnection], keyed by
@@ -497,6 +500,7 @@ class GuestLauncher(
             if (microGRuntimeDelegate.isInitialized()) {
                 microGRuntimeDelegate.value?.destroy()
             }
+            privateGames.close()
             unavailableGames.clear()
             guestServicesHosted?.destroyAll()
         }
@@ -1175,7 +1179,33 @@ class GuestLauncher(
             }
         }
 
+        private val privateServices by lazy {
+            ArchiveComponents(baseContext.packageManager, guestApkPath, guestResources, guestPackage) {
+                android.content.pm.ApplicationInfo(guestApplicationInfo)
+            }
+        }
+
+        // GmsCore binds its own broker by action and package. Android would
+        // resolve that pair to the device installation under a different UID.
+        private fun bindPrivateService(service: Intent, conn: ServiceConnection, flags: Int): Boolean {
+            val target = runCatching {
+                val archive = privateServices
+                val info = archive.query(archive.services, service, 0).firstOrNull()?.serviceInfo
+                    ?: return@runCatching null
+                Intent(service).setClassName(guestPackage, info.name)
+            }.getOrNull()
+            if (target == null) {
+                ArmbatLog.w("Armbat", "Private microG service unavailable; device fallback blocked")
+                return false
+            }
+            ArmbatLog.i("Armbat", "Private microG bind: ${target.component?.className}")
+            return guestServices.bind(target, conn, flags, preserveAction = true)
+        }
+
         override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean {
+            if (microGSettings && (service.component?.packageName ?: service.`package`) == guestPackage) {
+                return bindPrivateService(service, conn, flags)
+            }
             val playGames = PlayGamesSignIn.service(
                 service.component?.packageName ?: service.`package`,
                 service.component?.className, service.action,
@@ -1184,6 +1214,9 @@ class GuestLauncher(
             // GamesSignInActivity is private and cannot be started directly.
             if (playGames && microGTargets(service)) {
                 if (unavailableGames.contains(conn)) return true
+                if (microGPackages?.privateInstall == true) {
+                    return privateGames.bind(service, conn, flags)
+                }
                 val selected = MicroGComponents.active(baseContext)
                 val available = selected != null && PlayGamesSignIn.available(baseContext, selected)
                 return PlayGamesSignIn.connect(
@@ -1236,7 +1269,7 @@ class GuestLauncher(
         }
 
         override fun unbindService(conn: ServiceConnection) {
-            if (unavailableGames.unbind(conn)) return
+            if (privateGames.unbind(conn) || unavailableGames.unbind(conn)) return
             if (microGRuntimeDelegate.isInitialized() &&
                 microGRuntimeDelegate.value?.unbindService(conn) == true
             ) {

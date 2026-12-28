@@ -258,4 +258,5 @@
     <string name="microg_device_accounts">يدير microG على الجهاز (%1$s) الحسابات عبر Android. لا تتم مشاركة تسجيل الدخول مع الألعاب.</string>
     <string name="microg_page_failed">تعذّر فتح هذه الشاشة في microG.</string>
     <string name="play_games_sign_in_unavailable">تسجيل الدخول إلى ألعاب Google Play غير متاح.</string>
+    <string name="microg_games_consent">ألعاب Google Play الخاصة • %1$s\nهل تريد مشاركة اسم حساب واحد لهذه الجلسة؟ استخدم حسابًا ثانويًا فقط. تشترك الألعاب مع ARMBat في هوية تطبيق واحدة على Android.</string>
 </resources>

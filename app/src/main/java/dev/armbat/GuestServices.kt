@@ -57,6 +57,8 @@ class GuestServices(
     private val lock = Any()
     private val instances: MutableMap<String, Instance> = HashMap()
     private val bindings: MutableMap<ServiceConnection, String> = HashMap()
+    // Private calls can be cancelled before the main thread creates the service.
+    private val queued = java.util.IdentityHashMap<ServiceConnection, Any>()
     private val usable: MutableMap<String, Boolean> = HashMap()
     private var nextStartId = 1
 
@@ -70,29 +72,53 @@ class GuestServices(
     fun handles(intent: Intent): Boolean = intent.component?.packageName == packageName
 
     /** Answers a bind, or false when the guest has no such service. */
-    fun bind(intent: Intent, connection: ServiceConnection, flags: Int): Boolean {
+    fun bind(
+        intent: Intent,
+        connection: ServiceConnection,
+        flags: Int,
+        preserveAction: Boolean = false,
+    ): Boolean {
+        val action = if (preserveAction) intent.action else null
         val name = intent.component?.className ?: return false
         if (!isService(name)) {
             return false
         }
-        main.post {
-            val instance = obtain(name) ?: return@post
+        val ticket = Any()
+        if (preserveAction) synchronized(lock) {
+            if (queued.containsKey(connection) || bindings.containsKey(connection)) return true
+            queued[connection] = ticket
+        }
+        val component = ComponentName(packageName, name)
+        fun valid() = !preserveAction || synchronized(lock) { queued[connection] === ticket }
+        val posted = main.post {
+            if (!valid()) return@post
+            val instance = obtain(name)
             val added = synchronized(lock) {
-                instance.connections.add(connection).also { fresh ->
-                    if (fresh) bindings[connection] = name
+                if (!valid()) return@post
+                if (preserveAction) queued.remove(connection)
+                if (instance == null) {
+                    if (preserveAction) bindings[connection] = name
+                    preserveAction
+                } else {
+                    instance.connections.add(connection).also { fresh ->
+                        if (fresh) bindings[connection] = name
+                    }
                 }
             }
-            if (!added) {
-                return@post
-            }
-            val binder = ensureBinder(instance) ?: return@post
+            if (!added) return@post
+            val binder = instance?.let { ensureBinder(it, action) }
+            if (preserveAction && synchronized(lock) { bindings[connection] != name }) return@post
             runCatching {
-                connection.onServiceConnected(ComponentName(packageName, name), binder)
+                if (binder != null) connection.onServiceConnected(component, binder)
+                else if (preserveAction) connection.onNullBinding(component)
             }.onFailure {
                 ArmbatLog.e(TAG, "guest service $name not connected", it)
             }
         }
-        return true
+        if (!posted && preserveAction) synchronized(lock) {
+            if (valid()) queued.remove(connection)
+        }
+        return posted
     }
 
     /** Answers a start, or null when the guest has no such service. */
@@ -129,7 +155,10 @@ class GuestServices(
      * registered and throw.
      */
     fun unbind(connection: ServiceConnection): Boolean {
-        val name = synchronized(lock) { bindings.remove(connection) } ?: return false
+        val name = synchronized(lock) {
+            if (queued.remove(connection) != null) return true
+            bindings.remove(connection)
+        } ?: return false
         main.post {
             val instance = synchronized(lock) { instances[name] } ?: return@post
             val remaining = synchronized(lock) {
@@ -154,7 +183,11 @@ class GuestServices(
 
     /** Ends every service the guest left running; a service is part of its world. */
     fun destroyAll() {
-        val live = synchronized(lock) { instances.values.toList() }
+        val live = synchronized(lock) {
+            queued.clear()
+            bindings.clear()
+            instances.values.toList()
+        }
         for (instance in live) {
             end(instance)
         }
@@ -192,7 +225,7 @@ class GuestServices(
     }
 
     /** A started service never binds; onBind runs only when a caller binds it. */
-    private fun ensureBinder(instance: Instance): IBinder? {
+    private fun ensureBinder(instance: Instance, action: String?): IBinder? {
         val already = synchronized(lock) {
             if (instance.bindCalled) {
                 true
@@ -205,7 +238,7 @@ class GuestServices(
             return instance.binder
         }
         return runCatching {
-            instance.service.onBind(Intent().setClassName(packageName, instance.name))
+            instance.service.onBind(Intent(action).setClassName(packageName, instance.name))
         }.onSuccess { binder ->
             synchronized(lock) { instance.binder = binder }
         }.getOrElse {

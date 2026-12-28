@@ -28,6 +28,17 @@ class MicroGRuntime private constructor(
     private val packages: MicroGPackages,
     private val sharedPackageManager: PackageManager,
 ) {
+    @Volatile private var gamesAccount: String? = null
+
+    // Use a separate runtime so ordinary guest package lookups and unrelated
+    // services never acquire the account selected for this Games connection.
+    internal fun forGames(name: String): MicroGRuntime {
+        check(packages.privateInstall)
+        return MicroGRuntime(host, gameContext, packages, sharedPackageManager).also {
+            it.gamesAccount = name
+        }
+    }
+
     private val lock = Any()
     private val hosted = HashMap<String, HostedPackage>()
 
@@ -75,9 +86,13 @@ class MicroGRuntime private constructor(
         return listOf(provider)
     }
 
+    internal fun revokeGamesAccount() {
+        gamesAccount = null
+    }
+
     fun destroy() {
-        val snapshot = synchronized(lock) { hosted.values.toList() }
-        hosted.clear()
+        revokeGamesAccount()
+        val snapshot = synchronized(lock) { hosted.values.toList().also { hosted.clear() } }
         for (item in snapshot) {
             runCatching { item.destroy() }
         }
@@ -154,7 +169,7 @@ class MicroGRuntime private constructor(
         }
 
         fun bind(intent: Intent, connection: ServiceConnection, flags: Int): Boolean =
-            services().bind(intent, connection, flags)
+            services().bind(intent, connection, flags, preserveAction = gamesAccount != null)
 
         fun start(intent: Intent): android.content.ComponentName? = services().start(intent)
 
@@ -265,7 +280,11 @@ class MicroGRuntime private constructor(
     ) : ContextWrapper(base) {
 
         private val storage = packages.storage(owner.packageName)
-        private val restrictedAccounts by lazy { PrivateMicroGAccounts.restricted(this) }
+        private val restrictedAccounts by lazy {
+            if (owner.packageName == PlayGamesSignIn.PACKAGE && gamesAccount != null)
+                PrivateMicroGAccounts.games(this, host) { gamesAccount }
+            else PrivateMicroGAccounts.restricted(this)
+        }
 
         private fun dir(name: String): File =
             storage.child(storage.root, name).apply { mkdirs() }

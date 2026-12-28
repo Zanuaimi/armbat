@@ -155,7 +155,22 @@ internal object PrivateMicroGAccounts {
     // never fall through to the device AccountManager or open the UI vault.
     fun restricted(context: Context): AccountManager = manager(context, null)
 
-    private fun manager(context: Context, vault: Vault?): AccountManager {
+    fun choices(host: Context): List<String> =
+        (Vault(file(host)).call("getAccounts", arrayOf(TYPE)) as Array<*>)
+            .filterIsInstance<Account>().map { it.name }.sorted()
+
+    // This facade exposes only the selected identity. The normal UI manager
+    // remains the sole owner of passwords, token caches and account mutations.
+    fun games(context: Context, host: Context, selected: () -> String?): AccountManager =
+        manager(context, null) { type ->
+            visibleNames(type, selected(), choices(host)).map { Account(it, TYPE) }.toTypedArray()
+        }
+
+    internal fun visibleNames(type: String?, selected: String?, names: List<String>): List<String> =
+        if (acceptsType(type) && selected != null && selected in names) listOf(selected)
+        else emptyList()
+
+    private fun manager(context: Context, vault: Vault?, allowed: ((String?) -> Array<Account>)? = null): AccountManager {
         val service = Class.forName("android.accounts.IAccountManager")
         val proxy = Proxy.newProxyInstance(service.classLoader, arrayOf(service)) { self, method, args ->
             when (method.name) {
@@ -165,8 +180,10 @@ internal object PrivateMicroGAccounts {
                 "asBinder" -> null
                 else -> if (vault != null) vault.call(method.name, args ?: emptyArray())
                 else when (method.name) {
-                    "getAccounts", "getAccountsAsUser", "getAccountsForPackage",
-                    "getAccountsByTypeForPackage" -> emptyArray<Account>()
+                    "getAccounts", "getAccountsAsUser" ->
+                        runCatching { allowed?.invoke(args?.firstOrNull() as? String) }.getOrNull()
+                            ?: emptyArray<Account>()
+                    "getAccountsForPackage", "getAccountsByTypeForPackage" -> emptyArray<Account>()
                     "getAuthenticatorTypes" -> emptyArray<android.accounts.AuthenticatorDescription>()
                     "getPassword", "getUserData", "peekAuthToken",
                     "registerAccountListener", "unregisterAccountListener" -> null
