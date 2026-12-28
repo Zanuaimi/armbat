@@ -19,6 +19,8 @@ internal class UnavailableGamesBindings {
     private val main = Handler(Looper.getMainLooper())
     private val connections = GamesConnections<ServiceConnection, Binder>()
 
+    fun contains(connection: ServiceConnection): Boolean = connections.contains(connection)
+
     fun bind(intent: Intent, connection: ServiceConnection): Boolean {
         val name = intent.component ?: ComponentName(
             PlayGamesSignIn.PACKAGE,
@@ -49,7 +51,7 @@ internal class UnavailableGamesBindings {
         if (!connections.add(connection, broker)) return true
         main.post {
             if (connections.active(connection, broker)) {
-                ArmbatLog.i("Armbat", "Play Games: private authenticator unavailable")
+                ArmbatLog.i("Armbat", "Play Games: service unavailable")
                 try {
                     connection.onServiceConnected(name, broker)
                 } catch (error: RuntimeException) {
@@ -102,6 +104,9 @@ internal class GamesConnections<C : Any, B : Any> {
         bindings[connection] = binder
         return true
     }
+
+    @Synchronized
+    fun contains(connection: C): Boolean = bindings.containsKey(connection)
 
     @Synchronized
     fun active(connection: C, binder: B): Boolean = bindings[connection] === binder

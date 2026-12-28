@@ -1158,20 +1158,23 @@ class GuestLauncher(
             // The provider must create its own sign-in PendingIntent. Its
             // GamesSignInActivity is private and cannot be started directly.
             if (playGames && microGTargets(service)) {
-                val selected = MicroGComponents.active(baseContext) ?: return false
-                if (!PlayGamesSignIn.available(baseContext, selected)) {
-                    if (selected.source == MicroGComponents.Source.PRIVATE) {
-                        return unavailableGames.bind(service, conn)
-                    }
-                    ArmbatLog.i(TAG, "Play Games bind declined: no compatible device microG provider")
-                    return false
-                }
-                val target = if (service.component == null && service.`package` == null) {
-                    Intent(service).setPackage(PlayGamesSignIn.PACKAGE)
-                } else service
-                val bound = bindHostService(target, conn, flags)
-                ArmbatLog.i(TAG, "Play Games device bind accepted: $bound")
-                return bound
+                if (unavailableGames.contains(conn)) return true
+                val selected = MicroGComponents.active(baseContext)
+                val available = selected != null && PlayGamesSignIn.available(baseContext, selected)
+                return PlayGamesSignIn.connect(
+                    available,
+                    bindDevice = {
+                        val target = if (service.component == null && service.`package` == null) {
+                            Intent(service).setPackage(PlayGamesSignIn.PACKAGE)
+                        } else service
+                        bindHostService(target, conn, flags)
+                    },
+                    unavailable = {
+                        // Never register the same connection with both hosts.
+                        if (hostServiceConnections.containsKey(conn)) false
+                        else unavailableGames.bind(service, conn)
+                    },
+                )
             }
             if (microGTargets(service)) {
                 if (microGRuntime?.bindService(service, conn, flags) == true) return true

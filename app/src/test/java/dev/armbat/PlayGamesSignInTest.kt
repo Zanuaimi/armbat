@@ -23,9 +23,29 @@ class PlayGamesSignInTest {
         assertFalse(bindings.active(connection, first))
         assertFalse(bindings.remove(connection, first))
         assertTrue(bindings.active(connection, second))
+        assertTrue(bindings.contains(connection))
         bindings.clear()
+        assertFalse(bindings.contains(connection))
         assertFalse(bindings.active(connection, second))
         assertFalse(bindings.remove(connection))
+    }
+
+    @Test
+    fun unavailableProviderNeverBindsDevice() {
+        assertTrue(PlayGamesSignIn.connect(false, { error("unexpected device bind") }, { true }))
+    }
+
+    @Test
+    fun rejectedDeviceBindFallsBackOnce() {
+        var attempts = 0
+        assertTrue(PlayGamesSignIn.connect(true, { false }, { attempts++; true }))
+        assertEquals(1, attempts)
+        assertFalse(PlayGamesSignIn.connect(true, { false }, { false }))
+    }
+
+    @Test
+    fun acceptedDeviceBindDoesNotAlsoSendFailure() {
+        assertTrue(PlayGamesSignIn.connect(true, { true }, { error("unexpected failure") }))
     }
 
     @Test
