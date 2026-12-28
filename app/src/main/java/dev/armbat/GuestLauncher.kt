@@ -1147,8 +1147,16 @@ class GuestLauncher(
             // GamesSignInActivity is private and cannot be started directly.
             if (playGames && microGTargets(service)) {
                 val selected = MicroGComponents.active(baseContext) ?: return false
-                if (!PlayGamesSignIn.available(baseContext, selected)) return false
-                return bindHostService(service, conn, flags)
+                if (!PlayGamesSignIn.available(baseContext, selected)) {
+                    ArmbatLog.i(TAG, "Play Games bind declined: no compatible device microG provider")
+                    return false
+                }
+                val target = if (service.component == null && service.`package` == null) {
+                    Intent(service).setPackage(PlayGamesSignIn.PACKAGE)
+                } else service
+                val bound = bindHostService(target, conn, flags)
+                ArmbatLog.i(TAG, "Play Games device bind accepted: $bound")
+                return bound
             }
             if (microGTargets(service)) {
                 if (microGRuntime?.bindService(service, conn, flags) == true) return true

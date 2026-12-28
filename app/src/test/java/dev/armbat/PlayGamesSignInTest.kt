@@ -24,6 +24,11 @@ class PlayGamesSignInTest {
     fun unrelatedServicesStayHosted() {
         val action = "com.google.android.gms.games.service.START"
         assertTrue(PlayGamesSignIn.service(gms, null, action))
+        assertTrue(PlayGamesSignIn.service(null, null, action))
+        assertTrue(PlayGamesSignIn.service(null, null,
+            "com.google.android.gms.games.internal.connect.service.START"))
+        assertFalse(PlayGamesSignIn.service(null, null, "com.google.android.gms.ads.service.START"))
+        assertFalse(PlayGamesSignIn.service(null, "other.Service", action))
         assertTrue(PlayGamesSignIn.service(gms, null,
             "com.google.android.gms.games.internal.connect.service.START"))
         assertFalse(PlayGamesSignIn.service("other.package", null, action))
