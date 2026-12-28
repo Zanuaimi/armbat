@@ -249,7 +249,15 @@ class GuestActivity : ComponentActivity() {
             GuestStorage.request(this)
             return
         }
-        if (!askedPermissions) {
+        val page = intent.getStringExtra(EXTRA_MICROG_PAGE)?.let { name ->
+            MicroGPage.entries.firstOrNull { it.name == name } ?: run {
+                showError(getString(R.string.microg_page_failed))
+                return
+            }
+        }
+        if (page != null) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else if (!askedPermissions) {
             val missing = GuestPermissions.missing(this, guest, path)
             if (missing.isNotEmpty()) {
                 askedPermissions = true
@@ -260,7 +268,7 @@ class GuestActivity : ComponentActivity() {
         }
         launching = true
         ArmbatLog.i(TAG, "standalone launch: $path")
-        guest.launch(path) { error ->
+        guest.launch(path, page) { error ->
             launching = false
             if (error != null) {
                 showError(error)
@@ -372,6 +380,7 @@ class GuestActivity : ComponentActivity() {
 
     @Suppress("DEPRECATION")
     override fun startActivityFromChild(child: Activity, intent: Intent, requestCode: Int) {
+        if (guest.routeSignIn(child, null, intent, requestCode)) return
         if (guest.startGuestActivity(intent, requestCode)) {
             return
         }
@@ -385,6 +394,7 @@ class GuestActivity : ComponentActivity() {
         requestCode: Int,
         options: Bundle?,
     ) {
+        if (guest.routeSignIn(child, null, intent, requestCode)) return
         if (guest.startGuestActivity(intent, requestCode)) {
             return
         }
@@ -401,6 +411,7 @@ class GuestActivity : ComponentActivity() {
 
     companion object {
         private const val TAG = "Armbat"
+        private const val EXTRA_MICROG_PAGE = "microgPage"
         private const val EXTRA_ARCHIVE = "archive"
         private const val EXTRA_LABEL = "label"
         private const val EXTRA_ICON = "icon"
@@ -432,6 +443,7 @@ class GuestActivity : ComponentActivity() {
             label: String?,
             iconPath: String?,
             overlay: PerfOverlay.Launch? = null,
+            page: MicroGPage? = null,
         ) {
             // A standalone world owns the :guest process and can only end it
             // from its own main thread (see GuestLauncher.endWorld). A guest
@@ -440,12 +452,16 @@ class GuestActivity : ComponentActivity() {
             // into the dead world, leaving only the splash screen. Every
             // standalone launch starts from a fresh process.
             val previous = previousGuestPid(context)
+            if (previous != null && page != null) {
+                throw IllegalStateException(context.getString(R.string.error_app_running))
+            }
             if (previous != null) {
                 ArmbatLog.i(TAG, "reaping stale guest process pid=$previous")
                 android.os.Process.killProcess(previous)
             }
             val intent = Intent(context, GuestActivity::class.java)
                 .putExtra(EXTRA_ARCHIVE, apkPath)
+                .putExtra(EXTRA_MICROG_PAGE, page?.name)
                 .putExtra(EXTRA_LABEL, label)
                 .putExtra(EXTRA_ICON, iconPath)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)

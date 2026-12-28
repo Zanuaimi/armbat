@@ -87,8 +87,16 @@ object MicroGComponents {
         val installedAt: Long,
         val source: Source = Source.PRIVATE,
         val gmsVersion: String = version,
+        val gmsPackageName: String = GMS.packageName,
         val vendingVersion: String? = null,
     ) {
+        fun ownsAccounts(registeredPackage: String?): Boolean =
+            source == Source.DEVICE && gmsPackageName == registeredPackage
+
+        fun sameProvider(other: Installed?): Boolean =
+            other != null && source == other.source && gmsPackageName == other.gmsPackageName &&
+                gms == other.gms && installedAt == other.installedAt && gmsVersion == other.gmsVersion
+
         val bytes: Long get() = gms.length() + (vending?.length() ?: 0L)
         val recommended: Boolean get() = matchesRecommended(version)
     }
@@ -157,6 +165,21 @@ object MicroGComponents {
     private fun normalizeVersion(version: String): String =
         version.trim().removePrefix("v").removePrefix("V")
 
+    // Never request accounts or tokens on behalf of a guest. Android and the
+    // registered microG authenticator own the account and its sign-in session.
+    internal fun canManageAccounts(context: Context, selected: Installed): Boolean {
+        if (selected.source != Source.DEVICE) return false
+        val owner = try {
+            android.accounts.AccountManager.get(context).authenticatorTypes
+                .singleOrNull { it.type == GOOGLE_ACCOUNT_TYPE }?.packageName
+        } catch (_: SecurityException) {
+            null
+        }
+        return selected.ownsAccounts(owner)
+    }
+
+    internal const val GOOGLE_ACCOUNT_TYPE = "com.google"
+
     private fun fromDevice(context: Context): Installed? {
         val manager = context.packageManager
         val flags = PackageManager.GET_ACTIVITIES or PackageManager.GET_SERVICES or
@@ -184,6 +207,7 @@ object MicroGComponents {
             vending = vendingPath?.let(::File),
             installedAt = gmsPackage.lastUpdateTime,
             source = Source.DEVICE,
+            gmsPackageName = gmsPackage.packageName,
             gmsVersion = gmsVersion,
             vendingVersion = vendingInfo?.let(::versionOf),
         )

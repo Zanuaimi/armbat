@@ -1,5 +1,7 @@
 package dev.armbat
 
+import android.content.Intent
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -37,6 +39,14 @@ import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
 
+// Only exported GmsCore entry points can be requested by the standalone host.
+enum class MicroGPage(val label: Int, val activity: String, val action: String) {
+    SETTINGS(R.string.microg_open_settings, "org.microg.gms.ui.MainSettingsActivity", Intent.ACTION_MAIN),
+    LOGIN(R.string.microg_add_account, "", Settings.ACTION_ADD_ACCOUNT),
+    ACCOUNTS(R.string.microg_manage_accounts, "org.microg.gms.accountsettings.ui.LoaderActivity",
+        "com.google.android.gms.accountsettings.action.VIEW_SETTINGS"),
+}
+
 /** The microG screen for the optional user-started download. */
 @Composable
 fun MicroGScreen(onBack: () -> Unit) {
@@ -50,6 +60,13 @@ fun MicroGScreen(onBack: () -> Unit) {
     var showDelete by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
     var pollKey by remember { mutableStateOf(0) }
+
+    val focused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    LaunchedEffect(focused) {
+        if (focused && !downloading && !deleting) {
+            installed = MicroGComponents.active(context)
+        }
+    }
 
     BackHandler(enabled = showDelete) { showDelete = false }
     BackHandler(enabled = showConsent) { showConsent = false }
@@ -212,7 +229,7 @@ fun MicroGScreen(onBack: () -> Unit) {
                     MicroGSectionLabel(stringResource(R.string.microg_components_label))
                     MicroGComponentRow(
                         name = "GmsCore",
-                        packageName = MicroGComponents.GMS.packageName,
+                        packageName = current.gmsPackageName,
                         role = stringResource(R.string.microg_gmscore_role),
                         state = stringResource(R.string.microg_component_present),
                         present = true,
@@ -234,6 +251,7 @@ fun MicroGScreen(onBack: () -> Unit) {
                         version = current.vendingVersion,
                     )
                     if (!downloading) {
+                        MicroGPages(current, enabled = !deleting)
                         Spacer(Modifier.height(16.dp))
                         when {
                             !current.recommended -> {
@@ -376,6 +394,78 @@ fun MicroGScreen(onBack: () -> Unit) {
             onDismiss = { showDelete = false },
         )
     }
+}
+
+@Composable
+private fun MicroGPages(current: MicroGComponents.Installed, enabled: Boolean) {
+    val context = LocalContext.current
+    var message by remember(current) { mutableStateOf<Int?>(null) }
+    val focused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    val accounts = remember(current, focused) {
+        MicroGComponents.canManageAccounts(context, current)
+    }
+    Spacer(Modifier.height(16.dp))
+    MicroGSectionLabel(stringResource(R.string.microg_accounts))
+    for (page in MicroGPage.entries) {
+        if (page == MicroGPage.LOGIN) {
+            Spacer(Modifier.height(12.dp))
+            Text(
+                when {
+                    current.source == MicroGComponents.Source.PRIVATE ->
+                        stringResource(R.string.microg_private_accounts)
+                    !accounts -> stringResource(R.string.microg_no_authenticator)
+                    else -> stringResource(R.string.microg_device_accounts, current.gmsPackageName)
+                },
+                color = HoloDim, fontSize = 13.sp, lineHeight = 19.sp,
+            )
+        }
+        val settings = page == MicroGPage.SETTINGS
+        Spacer(Modifier.height(8.dp))
+        MicroGActionButton(stringResource(page.label), enabled && (settings || accounts),
+            Modifier.fillMaxWidth()) {
+            message = null
+            // The user may have replaced or removed microG while this page
+            // was in the background. Never switch account providers silently.
+            val active = MicroGComponents.active(context)
+            if (!current.sameProvider(active) ||
+                (!settings && !MicroGComponents.canManageAccounts(context, current))
+            ) {
+                message = R.string.microg_page_failed
+                return@MicroGActionButton
+            }
+            try {
+                when {
+                    page == MicroGPage.LOGIN -> {
+                        val add = Intent(page.action).putExtra(
+                            Settings.EXTRA_ACCOUNT_TYPES, arrayOf(MicroGComponents.GOOGLE_ACCOUNT_TYPE),
+                        )
+                        val system = context.packageManager.resolveActivity(
+                            add, android.content.pm.PackageManager.MATCH_SYSTEM_ONLY,
+                        )?.activityInfo
+                        if (system == null) {
+                            message = R.string.microg_page_failed
+                        } else {
+                            context.startActivity(add.setClassName(system.packageName, system.name))
+                        }
+                    }
+                    settings && current.source == MicroGComponents.Source.PRIVATE ->
+                        GuestActivity.start(context, current.gms.absolutePath,
+                            context.getString(page.label), iconPath = null, page = page)
+                    else -> {
+                        context.startActivity(Intent(page.action)
+                            .setClassName(current.gmsPackageName, page.activity))
+                    }
+                }
+            } catch (_: IllegalStateException) {
+                message = R.string.error_app_running
+            } catch (_: android.content.ActivityNotFoundException) {
+                message = R.string.microg_page_failed
+            } catch (_: SecurityException) {
+                message = R.string.microg_page_failed
+            }
+        }
+    }
+    message?.let { Text(stringResource(it), color = HoloText, fontSize = 13.sp) }
 }
 
 @Composable

@@ -393,7 +393,7 @@ class GuestLauncher(
          * the platform would answer both from the container's manifest.
          */
         private val microGPackages: MicroGPackages? by lazy {
-            MicroGPackages.create(baseContext, baseContext.packageManager, baseContext.packageName)
+            MicroGPackages.create(baseContext, baseContext.packageManager, baseContext.packageName, guestPackage)
         }
 
         private val guestPackageManager: GuestPackageManager by lazy {
@@ -1132,6 +1132,17 @@ class GuestLauncher(
         }
 
         override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean {
+            val playGames = PlayGamesSignIn.service(
+                service.component?.packageName ?: service.`package`,
+                service.component?.className, service.action,
+            )
+            // The provider must create its own sign-in PendingIntent. Its
+            // GamesSignInActivity is private and cannot be started directly.
+            if (playGames && microGTargets(service)) {
+                val selected = MicroGComponents.active(baseContext) ?: return false
+                if (!PlayGamesSignIn.available(baseContext, selected)) return false
+                return bindHostService(service, conn, flags)
+            }
             if (microGTargets(service)) {
                 if (microGRuntime?.bindService(service, conn, flags) == true) return true
                 refuseService("bindService", service)
@@ -1140,28 +1151,30 @@ class GuestLauncher(
             if (guestServices.handles(service)) {
                 return guestServices.bind(service, conn, flags)
             }
-            if (presentOnHost(service)) {
-                var created = false
-                val adapter = synchronized(hostServiceConnections) {
-                    hostServiceConnections[conn] ?: HostServiceConnection(conn).also {
-                        hostServiceConnections[conn] = it
-                        created = true
-                    }
-                }
-                val bound = runCatching {
-                    super.bindService(service, adapter, flags)
-                }.getOrDefault(false)
-                if (!bound && created) {
-                    synchronized(hostServiceConnections) {
-                        if (hostServiceConnections[conn] === adapter) {
-                            hostServiceConnections.remove(conn)
-                        }
-                    }
-                }
-                return bound
-            }
+            if (presentOnHost(service)) return bindHostService(service, conn, flags)
             refuseService("bindService", service)
             return false
+        }
+
+        private fun bindHostService(service: Intent, conn: ServiceConnection, flags: Int): Boolean {
+            var created = false
+            val adapter = synchronized(hostServiceConnections) {
+                hostServiceConnections[conn] ?: HostServiceConnection(conn).also {
+                    hostServiceConnections[conn] = it
+                    created = true
+                }
+            }
+            val bound = runCatching {
+                super.bindService(service, adapter, flags)
+            }.getOrDefault(false)
+            if (!bound && created) {
+                synchronized(hostServiceConnections) {
+                    if (hostServiceConnections[conn] === adapter) {
+                        hostServiceConnections.remove(conn)
+                    }
+                }
+            }
+            return bound
         }
 
         override fun unbindService(conn: ServiceConnection) {
@@ -1870,12 +1883,65 @@ class GuestLauncher(
      */
     private val externalRequests = HashMap<Int, ExternalRequest>()
     private var nextExternalRequestCode = 0x7700
+    private class PendingSignIn(
+        val request: ExternalRequest,
+        val provider: MicroGComponents.Installed,
+        val timeout: Runnable,
+    )
+
+    private val signIns = SignInRequests<PendingSignIn>()
+    private val signInHandler = Handler(Looper.getMainLooper())
+
+    // Both child activities and Instrumentation can receive the launch.
+    // Bind the reply to the original activity and fragment, never the top
+    // activity at the time Android replies.
+    fun routeSignIn(caller: Activity, who: String?, intent: Intent, code: Int): Boolean {
+        val component = intent.component
+        if (!PlayGamesSignIn.activity(component?.packageName ?: intent.`package`,
+                component?.className, intent.action)) return false
+        val current = session ?: return false
+        val selected = MicroGComponents.active(host) ?: return false
+        if (code < 0) return true
+        val request = ExternalRequest(caller, who, code)
+        fun cancel() {
+            signInHandler.post {
+                if (session === current && current.stack.any { it.activity === caller && !it.destroyed }) {
+                    deliverExternal(request, Activity.RESULT_CANCELED, null)
+                }
+            }
+        }
+        if (component?.className == PlayGamesSignIn.GAMES ||
+            !PlayGamesSignIn.available(host, selected) ||
+            intent.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0) {
+            cancel()
+            return true
+        }
+
+        val hostCode = signIns.allocate() ?: run {
+            cancel()
+            return true
+        }
+        val timeout = Runnable {
+            if (signIns.finish(hostCode) != null) cancel()
+        }
+        signIns.add(hostCode, PendingSignIn(request, selected, timeout))
+        try {
+            // Keep the guest's configuration intact. Only the provider can
+            // validate the caller and grant a successful sign-in.
+            val auth = Intent(intent).setClassName(selected.gmsPackageName, PlayGamesSignIn.AUTH)
+            host.startActivityForResult(auth, hostCode)
+            signInHandler.postDelayed(timeout, 180_000L)
+        } catch (_: RuntimeException) {
+            if (signIns.finish(hostCode) != null) cancel()
+        }
+        return true
+    }
 
     private fun allocateExternalRequestCode(): Int {
         while (true) {
             val code = nextExternalRequestCode
-            nextExternalRequestCode = if (code >= 0xfffe) 0x7700 else code + 1
-            if (!externalRequests.containsKey(code)) {
+            nextExternalRequestCode = if (code + 1 >= SignInRequests.FIRST) 0x7700 else code + 1
+            if (code !in externalRequests) {
                 return code
             }
         }
@@ -2020,10 +2086,14 @@ class GuestLauncher(
             requestCode: Int,
             options: android.os.Bundle?,
         ): Instrumentation.ActivityResult? {
+            val caller = target as? Activity ?: who as? Activity
+            if (caller != null && routeSignIn(caller, target as? String, intent, requestCode)) {
+                return null
+            }
             if (startGuestActivity(intent, requestCode)) {
                 return null
             }
-            ArmbatLog.i(TAG, "guest startActivity leaves the container: $intent")
+            ArmbatLog.i(TAG, "guest startActivity leaves the container")
             val activity = who as? Activity
             if (requestCode < 0 || activity == null) {
                 host.startActivity(intent, options)
@@ -2086,8 +2156,8 @@ class GuestLauncher(
         val libraryDir: String?,
     )
 
-    private fun prepare(apkPath: String): Prepared {
-        val activity = launchableActivity(apkPath)
+    private fun prepare(apkPath: String, page: MicroGPage?): Prepared {
+        val activity = launchableActivity(apkPath, page)
             ?: throw IllegalStateException(host.getString(R.string.error_no_activity))
         val name = activity.name
         // The archive's package names its data and obb folder on the shared
@@ -2320,7 +2390,7 @@ class GuestLauncher(
      * hierarchy, and the guest's own code has to start on the thread the
      * platform would have started it on (see loadArchive below).
      */
-    private fun start(prepared: Prepared) {
+    private fun start(prepared: Prepared, page: MicroGPage?) {
         // The archive's own network switch. The guest's sockets are answered by
         // the container, so the choice has to be in place before the kernel is
         // built, not when the first request arrives.
@@ -2548,7 +2618,9 @@ class GuestLauncher(
                 // The intent names the archive, so an application that reads
                 // the component it was started with sees the package its
                 // PackageManager knows, not the container's.
-                Intent().setClassName(prepared.packageName, prepared.name),
+                Intent().setClassName(prepared.packageName, prepared.name).apply {
+                    if (page != null) action = page.action
+                },
                 -1,
             ),
         )
@@ -3272,6 +3344,9 @@ class GuestLauncher(
             return
         }
         hosted.destroyed = true
+        signIns.discardIf({ it.request.activity === hosted.activity }) {
+            signInHandler.removeCallbacks(it.timeout)
+        }
         if (this.hosted === hosted) {
             this.hosted = null
         }
@@ -3425,6 +3500,22 @@ class GuestLauncher(
      * androidx).
      */
     fun onHostActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        if (signIns.issued(requestCode)) {
+            val pending = signIns.finish(requestCode) ?: return true
+            signInHandler.removeCallbacks(pending.timeout)
+            val current = session ?: return true
+            val request = pending.request
+            if (current.stack.none { it.activity === request.activity && !it.destroyed }) return true
+            val provider = pending.provider
+            if ((resultCode == Activity.RESULT_OK && data == null) ||
+                !provider.sameProvider(MicroGComponents.active(host)) ||
+                !PlayGamesSignIn.available(host, provider)
+            ) {
+                return deliverExternal(request, Activity.RESULT_CANCELED, null)
+            }
+            data?.setExtrasClassLoader(current.prepared.loader)
+            return deliverExternal(request, resultCode, data)
+        }
         val request = externalRequests.remove(requestCode)
         if (request == null) {
             // A request that left through the platform's own instrumentation
@@ -3439,6 +3530,10 @@ class GuestLauncher(
             }
             return false
         }
+        return deliverExternal(request, resultCode, data)
+    }
+
+    private fun deliverExternal(request: ExternalRequest, resultCode: Int, data: Intent?): Boolean {
         val activity = request.activity ?: return true
         if (request.who != null) {
             val delivered = GuestNatives.dispatchActivityResult(
@@ -3583,7 +3678,7 @@ class GuestLauncher(
      * window and its lifecycle are then created on the main thread.
      * The callback reports null on success.
      */
-    fun launch(apkPath: String, onResult: (String?) -> Unit) {
+    fun launch(apkPath: String, page: MicroGPage? = null, onResult: (String?) -> Unit) {
         // One world per process: the JIT, the guest heap and the archive's
         // libraries are mapped once, and a second prepare would rebind native
         // methods the running world already uses. Two hosts can exist in one
@@ -3609,7 +3704,7 @@ class GuestLauncher(
             var prepared: Prepared? = null
             var failure: String? = null
             try {
-                prepared = prepare(apkPath)
+                prepared = prepare(apkPath, page)
             } catch (error: Throwable) {
                 ArmbatLog.e(TAG, "guest launch failed", error)
                 failure = "${error.javaClass.simpleName}: ${error.message ?: host.getString(R.string.error_no_message)}"
@@ -3629,7 +3724,7 @@ class GuestLauncher(
                     return@runOnUiThread
                 }
                 onResult(try {
-                    start(ready)
+                    start(ready, page)
                     null
                 } catch (error: Throwable) {
                     ArmbatLog.e(TAG, "guest launch failed", error)
@@ -3836,6 +3931,9 @@ class GuestLauncher(
     }
 
     fun destroy() {
+        signInHandler.removeCallbacksAndMessages(null)
+        signIns.clear()
+        externalRequests.clear()
         displayListener?.let { listener ->
             runCatching {
                 val displays = host.getSystemService(DisplayManager::class.java)
@@ -4375,13 +4473,27 @@ class GuestLauncher(
     private fun satisfiedWithoutAsking(): Set<String> =
         if (GuestStorage.isAvailable()) STORAGE_FROM_ALL_FILES else emptySet()
 
-    private fun launchableActivity(apkPath: String): android.content.pm.ActivityInfo? {
+    private fun launchableActivity(apkPath: String, page: MicroGPage?): android.content.pm.ActivityInfo? {
         @Suppress("DEPRECATION")
         val archive = host.packageManager.getPackageArchiveInfo(
             apkPath,
             PackageManager.GET_ACTIVITIES or PackageManager.GET_META_DATA,
         ) ?: return null
         val activities = archive.activities ?: return null
+        if (page != null) {
+            if (page != MicroGPage.SETTINGS) return null
+            val installed = MicroGComponents.active(host) ?: return null
+            if (installed.source != MicroGComponents.Source.PRIVATE ||
+                installed.gms.absolutePath != apkPath ||
+                archive.packageName != MicroGComponents.GMS.packageName) return null
+            // This runs on the preparation worker. Verify the actual bytes
+            // again before presenting an account screen from private storage.
+            val asset = MicroGComponents.GMS
+            kotlinx.coroutines.runBlocking {
+                RangeDownloader.verify(installed.gms, asset.size, asset.sha256)
+            }
+            return activities.firstOrNull { it.name == page.activity && it.enabled && it.exported }
+        }
         for (activity in activities) {
             ArmbatLog.i(TAG, "activity in manifest: ${activity.name}")
         }

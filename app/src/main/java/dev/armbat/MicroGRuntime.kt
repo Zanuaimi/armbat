@@ -15,6 +15,7 @@ import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
 import dalvik.system.InMemoryDexClassLoader
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -263,14 +264,25 @@ class MicroGRuntime private constructor(
         private val owner: HostedPackage,
     ) : ContextWrapper(base) {
 
-        private fun dir(name: String): File =
-            File(privateRootDir(), name).apply { mkdirs() }
+        private val storage = packages.storage(owner.packageName)
 
-        private fun privateRootDir(): File {
-            val root = File(host.filesDir, "microg-runtime/${owner.packageName}")
-            root.mkdirs()
-            return root
-        }
+        private fun dir(name: String): File =
+            storage.child(storage.root, name).apply { mkdirs() }
+
+        override fun getDataDir(): File = storage.root.apply { mkdirs() }
+
+        override fun getFileStreamPath(name: String): File = storage.child(filesDir, name)
+
+        override fun openFileInput(name: String): FileInputStream = FileInputStream(getFileStreamPath(name))
+
+        override fun openFileOutput(name: String, mode: Int): FileOutputStream =
+            FileOutputStream(getFileStreamPath(name), (mode and Context.MODE_APPEND) != 0)
+
+        override fun deleteFile(name: String): Boolean = getFileStreamPath(name).delete()
+
+        override fun fileList(): Array<String> = filesDir.list() ?: emptyArray()
+
+        override fun databaseList(): Array<String> = dir("databases").list() ?: emptyArray()
 
         override fun getPackageName(): String = owner.packageName
 
@@ -298,10 +310,13 @@ class MicroGRuntime private constructor(
 
         override fun getDir(name: String, mode: Int): File = dir("app_$name")
 
-        override fun getDatabasePath(name: String): File = File(dir("databases"), name)
+        override fun getDatabasePath(name: String): File = storage.child(dir("databases"), name)
 
         override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
-            super.getSharedPreferences("microg.${owner.packageName}.$name", mode)
+            super.getSharedPreferences(storage.preference(name), mode)
+
+        override fun deleteSharedPreferences(name: String): Boolean =
+            super.deleteSharedPreferences(storage.preference(name))
 
         override fun getPackageCodePath(): String = owner.archivePath
 

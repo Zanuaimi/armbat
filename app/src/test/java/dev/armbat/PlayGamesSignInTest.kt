@@ -1,0 +1,80 @@
+package dev.armbat
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PlayGamesSignInTest {
+    private val gms = PlayGamesSignIn.PACKAGE
+
+    @Test
+    fun onlyRoutesProviderSignInScreens() {
+        val action = PlayGamesSignIn.SIGN_IN
+        assertTrue(PlayGamesSignIn.activity(gms, null, action))
+        assertTrue(PlayGamesSignIn.activity(gms, PlayGamesSignIn.AUTH, null))
+        assertTrue(PlayGamesSignIn.activity(gms, PlayGamesSignIn.GAMES, null))
+        assertFalse(PlayGamesSignIn.activity("game.example", "SignInHubActivity", action))
+        assertFalse(PlayGamesSignIn.activity(null, null, action))
+        assertFalse(PlayGamesSignIn.activity(gms, "other.Activity", action))
+    }
+
+    @Test
+    fun unrelatedServicesStayHosted() {
+        val action = "com.google.android.gms.games.service.START"
+        assertTrue(PlayGamesSignIn.service(gms, null, action))
+        assertTrue(PlayGamesSignIn.service(gms, null,
+            "com.google.android.gms.games.internal.connect.service.START"))
+        assertFalse(PlayGamesSignIn.service("other.package", null, action))
+        assertFalse(PlayGamesSignIn.service(gms, null, "com.google.android.gms.ads.service.START"))
+    }
+
+    @Test
+    fun completionOrTimeoutConsumesTheRequestExactlyOnce() {
+        val requests = SignInRequests<String>()
+        val code = checkNotNull(requests.allocate())
+        requests.add(code, "caller")
+        assertEquals("caller", requests.finish(code))
+        assertNull(requests.finish(code))
+        assertTrue(requests.issued(code))
+        assertFalse(requests.issued(code - 1))
+        assertFalse(requests.issued(code + 1))
+    }
+
+    @Test
+    fun closingOneActivityLeavesOtherRequestsIntact() {
+        val requests = SignInRequests<String>()
+        val first = checkNotNull(requests.allocate())
+        val second = checkNotNull(requests.allocate())
+        requests.add(first, "closed")
+        requests.add(second, "live")
+        val discarded = mutableListOf<String>()
+        requests.discardIf({ it == "closed" }) { discarded.add(it) }
+        assertEquals(listOf("closed"), discarded)
+        assertNull(requests.finish(first))
+        assertTrue(requests.issued(first))
+        assertEquals("live", requests.finish(second))
+    }
+
+    @Test
+    fun teardownDoesNotRecycleCodesForLateReplies() {
+        val requests = SignInRequests<String>()
+        val code = checkNotNull(requests.allocate())
+        requests.add(code, "closed")
+        requests.clear()
+        assertTrue(requests.issued(code))
+        assertNull(requests.finish(code))
+        assertTrue(checkNotNull(requests.allocate()) > code)
+    }
+
+    @Test
+    fun exhaustionDoesNotWrapIntoOtherRequestCodes() {
+        val requests = SignInRequests<String>()
+        for (code in SignInRequests.FIRST..0xfffe) {
+            assertEquals(code, checkNotNull(requests.allocate()))
+        }
+        assertNull(requests.allocate())
+        assertFalse(requests.issued(0xffff))
+    }
+}
