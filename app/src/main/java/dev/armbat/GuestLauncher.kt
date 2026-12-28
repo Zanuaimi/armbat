@@ -3110,6 +3110,12 @@ class GuestLauncher(
         // owns the theme, and the window's inflater and every view it creates
         // read the theme from there.
         val window = newWindow(activity)
+        if (context.microGSettings) {
+            // Mirror Activity.attach: after AppCompat's public factory declines
+            // a view, FragmentActivity must get a chance to inflate the named
+            // NavHostFragment before the generic view constructor runs.
+            field(window.layoutInflater, "mPrivateFactory", activity)
+        }
         // The platform builds the decor layout from the window style, and the
         // style is read from the theme: asking for the feature as well is what
         // keeps the decor from installing an action bar even when the archive's
