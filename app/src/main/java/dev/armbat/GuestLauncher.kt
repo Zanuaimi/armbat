@@ -1490,14 +1490,25 @@ class GuestLauncher(
             }
         }
 
+        var captureCheck: (() -> Unit)? = null
+        private val captureListener = android.view.ViewTreeObserver.OnPreDrawListener {
+            val root = parent as? ViewGroup
+            if (isEnabled && root != null && root.getChildAt(root.childCount - 1) === this) {
+                captureCheck?.invoke()
+            }
+            true
+        }
+
         override fun onAttachedToWindow() {
             super.onAttachedToWindow()
+            if (captureCheck != null) viewTreeObserver.addOnPreDrawListener(captureListener)
             val observer = viewTreeObserver
             observing = observer
             observer.addOnPreDrawListener(preDraw)
         }
 
         override fun onDetachedFromWindow() {
+            if (captureCheck != null) viewTreeObserver.removeOnPreDrawListener(captureListener)
             observing?.removeOnPreDrawListener(preDraw)
             observing = null
             super.onDetachedFromWindow()
@@ -3255,6 +3266,23 @@ class GuestLauncher(
     /** Puts the activity's decor into the host and makes it the visible one. */
     private fun settle(hosted: Hosted) {
         val frame = hosted.frame
+        if (hosted.microGSettings) {
+            // The host owns the real window. Keep child activities protected
+            // and follow the verified settings activity's own capture policy.
+            val secure = WindowManager.LayoutParams.FLAG_SECURE
+            if (hosted.info.name != MicroGPage.SETTINGS.activity) {
+                host.window.addFlags(secure)
+            } else {
+                fun syncCapturePolicy() {
+                    val flags = hosted.window.attributes.flags and secure
+                    if ((host.window.attributes.flags and secure) != flags) {
+                        host.window.setFlags(flags, secure)
+                    }
+                }
+                syncCapturePolicy()
+                frame.captureCheck = { syncCapturePolicy() }
+            }
+        }
         // The guest decor is not a window of its own, so the host's system bar
         // insets must not reach it: they would shift its content down inside
         // the virtual area while the guest still hit-tests from 0.
