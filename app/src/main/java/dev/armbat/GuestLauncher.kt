@@ -107,6 +107,7 @@ class GuestLauncher(
         parent: ClassLoader,
         private val apkPath: String,
         private val hostImage: Boolean,
+        private val legacyGamesStrings: Boolean,
     ) : DexClassLoader(dexPath, optimizedDirectory, libraryPath, parent) {
         private val archive: String = File(apkPath).toURI().toURL().toString()
         private val parentLoader: ClassLoader = parent
@@ -176,6 +177,12 @@ class GuestLauncher(
             try {
                 return super.loadClass(name, resolve)
             } catch (missing: ClassNotFoundException) {
+                // Tons of Guns bundles GooglePlayServicesUtil without its
+                // generated string table. Prefer the game's class if present.
+                if (legacyGamesStrings && name == "com.google.android.gms.R\$string" && memoryLoader == null) {
+                    ArmbatLog.i("Armbat", "Using legacy Play Games dialog strings")
+                    return com.google.android.gms.`R$string`::class.java
+                }
                 // A protector can decrypt its real dex into memory and hand it
                 // to the runtime through internals this ART no longer has (see
                 // recoverProtectorDex). Those classes never appear in the path
@@ -2274,6 +2281,7 @@ class GuestLauncher(
             ),
             apkPath,
             native.host,
+            legacyGamesStrings = archivePackage == "com.glu.tonsguns",
         )
         // The screen the guest is going to draw on is fixed here, before its
         // resources exist: an archive layouts its interface from the screen the
@@ -2302,7 +2310,9 @@ class GuestLauncher(
         // A failed attach is fatal: serving the container's own resources would
         // hand the guest the wrong package's assets and hide the real reason
         // behind a screen that never loads.
-        val resources = ApkResources.of(host, apkPath, screen)
+        val resources = ApkResources.of(
+            host, apkPath, screen, legacyGamesStrings = archivePackage == "com.glu.tonsguns",
+        )
             ?: error("apk resources not attached: $apkPath")
         val archivePackageInfo = runCatching {
             host.packageManager.getPackageArchiveInfo(
