@@ -169,18 +169,28 @@ object MicroGComponents {
     // registered microG authenticator own the account and its sign-in session.
     internal fun canManageAccounts(context: Context, selected: Installed): Boolean {
         if (selected.source != Source.DEVICE) return false
-        val owner = try {
+        return selected.ownsAccounts(accountOwner(context))
+    }
+
+    private fun accountOwner(context: Context): String? {
+        return try {
             android.accounts.AccountManager.get(context).authenticatorTypes
                 .singleOrNull { it.type == GOOGLE_ACCOUNT_TYPE }?.packageName
         } catch (_: SecurityException) {
             null
         }
-        return selected.ownsAccounts(owner)
     }
 
     internal const val GOOGLE_ACCOUNT_TYPE = "com.google"
 
-    private fun fromDevice(context: Context): Installed? {
+    // A private copy takes precedence for games, but it must not conceal
+    // a separately installed microG account provider in the settings UI.
+    internal fun deviceAccounts(context: Context): Installed? {
+        val owner = accountOwner(context) ?: return null
+        return fromDevice(context, owner)
+    }
+
+    private fun fromDevice(context: Context, owner: String? = null): Installed? {
         val manager = context.packageManager
         val flags = PackageManager.GET_ACTIVITIES or PackageManager.GET_SERVICES or
             PackageManager.GET_RECEIVERS or PackageManager.GET_PROVIDERS
@@ -192,6 +202,7 @@ object MicroGComponents {
             GMS.packageName,
         )
         val gmsPackage = candidates.firstNotNullOfOrNull { name ->
+            if (owner != null && name != owner) return@firstNotNullOfOrNull null
             runCatching { manager.getPackageInfo(name, flags) }.getOrNull()
                 ?.takeIf { isMicroGPackage(it, name) }
         } ?: return null

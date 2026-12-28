@@ -393,7 +393,10 @@ class GuestLauncher(
          * the platform would answer both from the container's manifest.
          */
         private val microGPackages: MicroGPackages? by lazy {
-            MicroGPackages.create(baseContext, baseContext.packageManager, baseContext.packageName, guestPackage)
+            // Settings runs GmsCore as the guest. Its own providers and
+            // services must use that application's loader and context.
+            if (guestPackage == MicroGComponents.GMS.packageName) null
+            else MicroGPackages.create(baseContext, baseContext.packageManager, baseContext.packageName, guestPackage)
         }
 
         private val guestPackageManager: GuestPackageManager by lazy {
@@ -2203,7 +2206,7 @@ class GuestLauncher(
         val builtForXLarge = screens and ApplicationInfo.FLAG_SUPPORTS_XLARGE_SCREENS != 0 &&
             (targetSdk < Build.VERSION_CODES.GINGERBREAD || screens and SMALLER_SCREENS == 0)
         stage(LaunchStage.NATIVE)
-        val native = nativeLibraries(apkPath)
+        val native = nativeLibraries(apkPath, preferHost = page == MicroGPage.SETTINGS)
         // The directory the archive's libraries really live in on this host:
         // the guest's extracted images, or the 64-bit copies this process runs.
         // It is reported as nativeLibraryDir, because a guest checks for a
@@ -3672,6 +3675,12 @@ class GuestLauncher(
      */
     private val hostToken: IBinder? by lazy { GuestNatives.activityToken(host) }
 
+    private fun launchError(error: Throwable, page: MicroGPage?): String {
+        val detail = if (page == null) error else
+            generateSequence(error) { it.cause }.take(10).last()
+        return "${detail.javaClass.simpleName}: ${detail.message ?: host.getString(R.string.error_no_message)}"
+    }
+
     /**
      * Starts an archive. Reading the archive's dex happens on a worker thread
      * (a cold run rewrites it for seconds); the guest's native world, its
@@ -3707,7 +3716,7 @@ class GuestLauncher(
                 prepared = prepare(apkPath, page)
             } catch (error: Throwable) {
                 ArmbatLog.e(TAG, "guest launch failed", error)
-                failure = "${error.javaClass.simpleName}: ${error.message ?: host.getString(R.string.error_no_message)}"
+                failure = launchError(error, page)
             }
             val ready = prepared
             host.runOnUiThread {
@@ -3729,7 +3738,7 @@ class GuestLauncher(
                 } catch (error: Throwable) {
                     ArmbatLog.e(TAG, "guest launch failed", error)
                     host.window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
-                    "${error.javaClass.simpleName}: ${error.message ?: host.getString(R.string.error_no_message)}"
+                    launchError(error, page)
                 })
             }
         }, "armbat-launch").start()
@@ -4548,7 +4557,7 @@ class GuestLauncher(
             ?: info.applicationInfo?.metaData?.getString(META_LIB_NAME)
     }
 
-    private fun nativeLibraries(apkPath: String): NativeLibraries {
+    private fun nativeLibraries(apkPath: String, preferHost: Boolean): NativeLibraries {
         // Android picks one ABI directory per application: armeabi-v7a when the
         // archive has one, armeabi otherwise. An archive built before the v7a
         // ABI existed still runs here, and System.loadLibrary has to find a
@@ -4572,8 +4581,10 @@ class GuestLauncher(
             }
         }
         val arm32 = byAbi["lib/armeabi-v7a/"] ?: byAbi["lib/armeabi/"]
-        if (arm32 == null) {
-            val arm64 = byAbi[ARM64_ABI]
+        // The verified settings APK can ship both ABIs. Match the hosted
+        // microG runtime's arm64 libraries instead of loading game stubs.
+        val arm64 = byAbi[ARM64_ABI]
+        if (arm32 == null || (preferHost && !arm64.isNullOrEmpty())) {
             return if (arm64.isNullOrEmpty()) {
                 NativeLibraries(null, false)
             } else {
