@@ -3358,10 +3358,33 @@ class GuestLauncher(
         }
     }
 
+    // microG's login_assistant.xml fixes the footer to light grey even when
+    // AppCompat supplies light button labels. Keep the original state lists
+    // and ripples, and never recolor web content or other activities.
+    private fun adjustLoginFooter(activity: Activity) {
+        fun button(name: String): android.widget.Button? {
+            val id = activity.resources.getIdentifier(name, "id", PlayGamesSignIn.PACKAGE)
+            if (id == 0) return null
+            return activity.findViewById<View>(id) as? android.widget.Button
+        }
+        val back = button("back_button") ?: return
+        val next = button("next_button") ?: return
+        val footer = back.parent as? ViewGroup ?: return
+        if (next.parent !== footer) return
+        val background = footer.background as? android.graphics.drawable.ColorDrawable ?: return
+        if (background.color != 0xffe4e7e9.toInt()) return
+        if (listOf(back, next).all { android.graphics.Color.luminance(it.textColors.defaultColor) > 0.45f }) {
+            footer.setBackgroundColor(0xff202124.toInt())
+        }
+    }
+
     /** Puts the activity's decor into the host and makes it the visible one. */
     private fun settle(hosted: Hosted) {
         val frame = hosted.frame
         if (hosted.microGSettings) {
+            if (hosted.info.name == "org.microg.gms.auth.login.LoginActivity") {
+                adjustLoginFooter(hosted.activity)
+            }
             // The host owns the real window. Keep child activities protected
             // and follow the verified settings activity's own capture policy.
             val secure = WindowManager.LayoutParams.FLAG_SECURE
