@@ -78,11 +78,26 @@ internal object PrivateMicroGAccounts {
 
         @Synchronized
         fun call(method: String, args: Array<out Any?>): Any? {
-            val records = read()
+            // Never log arguments, account identifiers, returned values or exception messages.
+            val adding = method == "addAccountExplicitly" || method == "addAccountExplicitlyWithVisibility"
+            if (adding) ArmbatLog.i("Armbat", "Private microG: account creation requested")
+            val records = try {
+                read()
+            } catch (error: Exception) {
+                ArmbatLog.w("Armbat", "Private microG: encrypted account store read failed")
+                throw error
+            }
             val account = args.firstOrNull() as? Account
             val name = account?.takeIf { it.type == TYPE }?.name
             val row = name?.let { records.optJSONObject(it) }
-            fun save() = write(records)
+            fun save() {
+                try {
+                    write(records)
+                } catch (error: Exception) {
+                    ArmbatLog.w("Armbat", "Private microG: encrypted account store write failed")
+                    throw error
+                }
+            }
             fun update(field: String, value: String?) {
                 if (row == null) return
                 row.put(field, value)
@@ -96,15 +111,32 @@ internal object PrivateMicroGAccounts {
                 }
                 "addAccountExplicitly", "addAccountExplicitlyWithVisibility" -> {
                     val secret = args[1] as? String
-                    if (name == null || row != null || secret.isNullOrEmpty()) return false
+                    if (name == null || row != null || secret.isNullOrEmpty()) {
+                        val reason = when {
+                            name == null -> "unsupported account type"
+                            row != null -> "existing record"
+                            else -> "missing session credential"
+                        }
+                        ArmbatLog.w("Armbat", "Private microG: account creation declined ($reason)")
+                        return false
+                    }
                     val entry = JSONObject().put("secret", secret)
                     val extras = args[2] as? Bundle
                     extras?.keySet()?.forEach { entry.put("data:$it", extras.getString(it)) }
                     records.put(name, entry)
                     save()
+                    // A diagnostic read must never change the result of the add operation.
+                    val verified = runCatching {
+                        read().optJSONObject(name)?.opt("secret") == secret
+                    }.getOrDefault(false)
+                    if (verified) ArmbatLog.i("Armbat", "Private microG: encrypted account saved and re-read")
+                    else ArmbatLog.w("Armbat", "Private microG: account read-back failed")
                     true
                 }
-                "getPassword" -> row?.opt("secret") as? String
+                "getPassword" -> (row?.opt("secret") as? String).also {
+                    if (it.isNullOrEmpty()) ArmbatLog.w("Armbat", "Private microG: credential unavailable")
+                    else ArmbatLog.i("Armbat", "Private microG: stored credential retrieved")
+                }
                 "getUserData" -> row?.opt("data:${args[1]}") as? String
                 "peekAuthToken" -> row?.opt("token:${args[1]}") as? String
                 "setUserData" -> update("data:${args[1]}", args[2] as? String)
@@ -149,7 +181,9 @@ internal object PrivateMicroGAccounts {
     // Construct an independent facade. Replacing the cached system service
     // would also change the account manager seen by unrelated activities.
     fun create(context: Context, host: Context): AccountManager =
-        manager(context, Vault(file(host)))
+        manager(context, Vault(file(host))).also {
+            ArmbatLog.i("Armbat", "Private microG: account manager ready")
+        }
 
     // A service loaded on behalf of a game has no account grant. It must
     // never fall through to the device AccountManager or open the UI vault.
