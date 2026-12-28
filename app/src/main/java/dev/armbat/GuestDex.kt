@@ -92,12 +92,16 @@ import java.util.zip.ZipFile
 object GuestDex {
 
     /** Bump when the rewrite rules or the cache layout change. */
-    private const val CACHE_VERSION = 49
+    private const val CACHE_VERSION = 50
 
     private const val CACHE_MARKER = ".ok"
     private const val DEX_CLASS_LOADER_CLASS = "Ldalvik/system/DexClassLoader;"
     private const val GUEST_DEX_CLASS_LOADER_CLASS = "Ldev/armbat/GuestDexClassLoader;"
-    private val DEX_LOADER_REPLACEMENT = mapOf(DEX_CLASS_LOADER_CLASS to GUEST_DEX_CLASS_LOADER_CLASS)
+    private val PLATFORM_ALLOCATIONS = mapOf(
+        DEX_CLASS_LOADER_CLASS to GUEST_DEX_CLASS_LOADER_CLASS,
+        "Landroid/app/AlertDialog\$Builder;" to "Ldev/armbat/GuestAlertBuilder;",
+        "Landroid/app/ProgressDialog;" to "Ldev/armbat/GuestProgressDialog;",
+    )
 
     /**
      * The sparse arrays whose default capacity Android 14 changed from ten to
@@ -440,7 +444,6 @@ object GuestDex {
                     PENDING_INTENT_CLASS,
                     ENVIRONMENT_CLASS,
                     ACTIVITY_THREAD_CLASS,
-                    DEX_CLASS_LOADER_CLASS,
                     WEB_SETTINGS_CLASS,
                     CONNECTIVITY_MANAGER_CLASS,
                     STORAGE_MANAGER_CLASS,
@@ -464,7 +467,7 @@ object GuestDex {
                     URL_CLASS,
                     INET_ADDRESS_CLASS,
                     SSL_SOCKET_CLASS,
-                ) + HTTP_CONNECTION_CLASSES +
+                ) + PLATFORM_ALLOCATIONS.keys + HTTP_CONNECTION_CLASSES +
                     (if (legacyWebView) listOf(WEBVIEW_CLASS) else emptyList()) +
                     glSurfaceViewOwners.orEmpty() +
                     (if (readsPixels) listOf(BITMAP_FACTORY_CLASS) else emptyList()) +
@@ -495,7 +498,7 @@ object GuestDex {
         val glOwners = glSurfaceViewOwners
             ?: resolveSubclassOwners(listOf(dex), GL_SURFACE_VIEW_CLASS)
         val brokenReferences = mutableSetOf<String>()
-        val replacements = DEX_LOADER_REPLACEMENT +
+        val replacements = PLATFORM_ALLOCATIONS +
             (if (legacySparseArrays) LEGACY_SPARSE_ARRAYS else emptyMap()) +
             (if (readsPixels) BITMAP_OPTIONS else emptyMap())
         fun rewriteInstruction(

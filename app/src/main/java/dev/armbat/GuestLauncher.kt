@@ -309,7 +309,29 @@ class GuestLauncher(
         private val guestPackage: String,
         val microGSettings: Boolean,
         private val startGuest: (Intent) -> Boolean,
-    ) : ContextWrapper(base) {
+    ) : ContextWrapper(base), GuestDialogResources {
+        private var dialogConfig: android.content.res.Configuration? = null
+        private var dialogAssets: Resources? = null
+
+        @Synchronized
+        override fun dialogResources(): Resources? {
+            if (microGSettings || !needsDialogScaling(
+                    guestResources.displayMetrics.densityDpi,
+                    baseContext.resources.displayMetrics.densityDpi,
+                )) return null
+            // A separate asset manager keeps the virtual display configuration
+            // intact. Use the current host configuration on each dialog launch.
+            val config = baseContext.resources.configuration
+            if (config == dialogConfig) return dialogAssets
+            val resources = ApkResources.of(
+                baseContext, guestApkPath,
+                legacyGamesStrings = (guestLoader as? GuestClassLoader)?.legacyGamesStrings == true,
+            ) ?: return null
+            dialogConfig = android.content.res.Configuration(config)
+            dialogAssets = resources
+            return resources
+        }
+
         private var guestTheme: Resources.Theme? = null
 
         /**
