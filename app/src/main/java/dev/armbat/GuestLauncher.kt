@@ -1704,6 +1704,7 @@ class GuestLauncher(
         val activity: Activity,
         val window: Window,
         val frame: GuestFrame,
+        val microGSettings: Boolean,
         /** The code the caller asked for this activity's result with. */
         val requestCode: Int,
     ) {
@@ -3159,7 +3160,7 @@ class GuestLauncher(
         // behind it. Registered first, the same finish() becomes the ordinary
         // "finish while creating" the queue already supports.
         val frame = GuestFrame(host, session.virtualWidth, session.virtualHeight, activity)
-        val hosted = Hosted(hostedInfo(archive), activity, window, frame, request.requestCode)
+        val hosted = Hosted(hostedInfo(archive), activity, window, frame, context.microGSettings, request.requestCode)
         session.stack.addLast(hosted)
         try {
             lifecycle(activity, "onCreate", null)
@@ -3192,8 +3193,15 @@ class GuestLauncher(
         }
     }
 
-    private fun resumeHosted(hosted: Hosted) {
+    private fun resumeActivity(hosted: Hosted) {
         lifecycle(hosted.activity, "onResume")
+        // FragmentActivity resumes its fragments in onPostResume. microG waits
+        // for that state before populating the device profile preference.
+        if (hosted.microGSettings) lifecycle(hosted.activity, "onPostResume")
+    }
+
+    private fun resumeHosted(hosted: Hosted) {
+        resumeActivity(hosted)
         hosted.resumed = true
         ArmbatLog.i(TAG, "lifecycle: onResume returned")
         // The guest activity is a child of the host, so its orientation request
@@ -3873,7 +3881,7 @@ class GuestLauncher(
         val start = android.os.SystemClock.uptimeMillis()
         var failure: Throwable? = null
         try {
-            lifecycle(hosted.activity, "onResume")
+            resumeActivity(hosted)
         } catch (error: Throwable) {
             failure = error
         }
