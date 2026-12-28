@@ -107,10 +107,13 @@ class GuestLauncher(
         parent: ClassLoader,
         private val apkPath: String,
         private val hostImage: Boolean,
-        private val legacyGamesStrings: Boolean,
+        archivePackage: String,
     ) : DexClassLoader(dexPath, optimizedDirectory, libraryPath, parent) {
         private val archive: String = File(apkPath).toURI().toURL().toString()
         private val parentLoader: ClassLoader = parent
+        val legacyGamesStrings by lazy {
+            needsLegacyGamesStrings(archivePackage) { archiveClass(it, false) }
+        }
 
         /**
          * The dex a protector decrypted in memory, if it never reached this
@@ -179,7 +182,7 @@ class GuestLauncher(
             } catch (missing: ClassNotFoundException) {
                 // Tons of Guns bundles GooglePlayServicesUtil without its
                 // generated string table. Prefer the game's class if present.
-                if (legacyGamesStrings && name == "com.google.android.gms.R\$string" && memoryLoader == null) {
+                if (name == LEGACY_GAMES_STRINGS && memoryLoader == null && legacyGamesStrings) {
                     ArmbatLog.i("Armbat", "Using legacy Play Games dialog strings")
                     return com.google.android.gms.`R$string`::class.java
                 }
@@ -2281,7 +2284,7 @@ class GuestLauncher(
             ),
             apkPath,
             native.host,
-            legacyGamesStrings = archivePackage == "com.glu.tonsguns",
+            archivePackage,
         )
         // The screen the guest is going to draw on is fixed here, before its
         // resources exist: an archive layouts its interface from the screen the
@@ -2311,7 +2314,7 @@ class GuestLauncher(
         // hand the guest the wrong package's assets and hide the real reason
         // behind a screen that never loads.
         val resources = ApkResources.of(
-            host, apkPath, screen, legacyGamesStrings = archivePackage == "com.glu.tonsguns",
+            host, apkPath, screen, legacyGamesStrings = loader.legacyGamesStrings,
         )
             ?: error("apk resources not attached: $apkPath")
         val archivePackageInfo = runCatching {
@@ -5269,3 +5272,15 @@ private fun compatibleDisplay(resources: Resources): Display? = runCatching {
  */
 internal fun guestPreferenceName(guestPackage: String, name: String): String =
     "guest.$guestPackage.$name"
+
+internal const val LEGACY_GAMES_STRINGS = "com.google.android.gms.R\$string"
+
+internal fun needsLegacyGamesStrings(packageName: String, lookup: (String) -> Class<*>): Boolean {
+    if (packageName != "com.glu.tonsguns") return false
+    return try {
+        lookup(LEGACY_GAMES_STRINGS)
+        false
+    } catch (_: ClassNotFoundException) {
+        true
+    }
+}

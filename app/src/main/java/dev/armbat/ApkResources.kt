@@ -108,15 +108,16 @@ object ApkResources {
         }
         @Suppress("DEPRECATION")
         val resources = if (legacyGamesStrings) {
+            val unavailable = context.getText(R.string.play_games_sign_in_unavailable)
             object : Resources(assets, metrics, configuration) {
                 override fun getText(id: Int): CharSequence {
                     if (id != com.google.android.gms.`R$string`.UNAVAILABLE) return super.getText(id)
-                    return if (configuration.locales[0].language == "ar") {
-                        "تسجيل الدخول إلى ألعاب Google Play غير متاح."
-                    } else {
-                        "Google Play Games sign-in is unavailable."
-                    }
+                    return unavailable
                 }
+
+                override fun getText(id: Int, def: CharSequence?): CharSequence =
+                    if (id == com.google.android.gms.`R$string`.UNAVAILABLE) unavailable
+                    else super.getText(id, def)
             }
         } else Resources(assets, metrics, configuration)
         if (screen != null) {

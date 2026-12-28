@@ -257,4 +257,5 @@
     <string name="microg_no_authenticator">Android has not registered this microG installation as the Google account provider.</string>
     <string name="microg_device_accounts">Android and device microG (%1$s) manage these accounts. This does not sign games in.</string>
     <string name="microg_page_failed">Could not open this microG screen.</string>
+    <string name="play_games_sign_in_unavailable">Google Play Games sign-in is unavailable.</string>
 </resources>
