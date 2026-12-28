@@ -253,7 +253,9 @@
     <string name="microg_open_settings">Open microG Settings</string>
     <string name="microg_add_account">Add Google Account</string>
     <string name="microg_manage_accounts">Manage Accounts</string>
-    <string name="microg_private_accounts">Private microG cannot save Google accounts. To add or manage accounts here, Android must recognize a separate device installation of microG as its Google account provider.</string>
+    <string name="microg_private_login">Add private Google account (experimental)</string>
+    <string name="microg_private_notice">Use a test account only. ARMBat stores microG session data encrypted on this device. Games run under the same Android app identity, so untrusted games could access private data. This does not enable Play Games sign-in yet.</string>
+    <string name="microg_private_accounts">Private accounts are separate from device accounts. Delete microG to remove private sessions.</string>
     <string name="microg_no_authenticator">Android has not registered this microG installation as the Google account provider.</string>
     <string name="microg_device_accounts">Android and device microG (%1$s) manage these accounts. This does not sign games in.</string>
     <string name="microg_page_failed">Could not open this microG screen.</string>

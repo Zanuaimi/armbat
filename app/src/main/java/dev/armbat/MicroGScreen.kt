@@ -42,9 +42,13 @@ import java.util.Locale
 // Only exported GmsCore entry points can be requested by the standalone host.
 enum class MicroGPage(val label: Int, val activity: String, val action: String) {
     SETTINGS(R.string.microg_open_settings, "org.microg.gms.ui.MainSettingsActivity", Intent.ACTION_MAIN),
+    PRIVATE_LOGIN(R.string.microg_private_login, "org.microg.gms.auth.login.LoginActivity",
+        "com.google.android.gms.auth.login.LOGIN"),
     LOGIN(R.string.microg_add_account, "", Settings.ACTION_ADD_ACCOUNT),
     ACCOUNTS(R.string.microg_manage_accounts, "org.microg.gms.accountsettings.ui.LoaderActivity",
-        "com.google.android.gms.accountsettings.action.VIEW_SETTINGS"),
+        "com.google.android.gms.accountsettings.action.VIEW_SETTINGS");
+
+    val privateActivity: Boolean get() = this == SETTINGS || this == PRIVATE_LOGIN
 }
 
 /** The microG screen for the optional user-started download. */
@@ -407,6 +411,32 @@ private fun MicroGPages(current: MicroGComponents.Installed, enabled: Boolean) {
     Spacer(Modifier.height(16.dp))
     MicroGSectionLabel(stringResource(R.string.microg_accounts))
     for (page in MicroGPage.entries) {
+        if (page == MicroGPage.PRIVATE_LOGIN) {
+            if (current.source == MicroGComponents.Source.PRIVATE && android.os.Build.VERSION.SDK_INT >= 28) {
+                var confirm by remember(current) { mutableStateOf(false) }
+                Spacer(Modifier.height(8.dp))
+                MicroGActionButton(stringResource(page.label), enabled, Modifier.fillMaxWidth()) {
+                    confirm = true
+                }
+                if (confirm) ConfirmDialog(
+                    title = stringResource(page.label),
+                    text = stringResource(R.string.microg_private_notice),
+                    confirm = stringResource(page.label),
+                    onDismiss = { confirm = false },
+                    onConfirm = {
+                        confirm = false
+                        try {
+                            check(current.sameProvider(MicroGComponents.active(context)))
+                            GuestActivity.start(context, current.gms.absolutePath,
+                                context.getString(page.label), iconPath = null, page = page)
+                        } catch (_: RuntimeException) {
+                            message = R.string.microg_page_failed
+                        }
+                    },
+                )
+            }
+            continue
+        }
         if (page == MicroGPage.LOGIN) {
             Spacer(Modifier.height(12.dp))
             Text(

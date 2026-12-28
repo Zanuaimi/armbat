@@ -725,7 +725,10 @@ class GuestLauncher(
             }.getOrNull()
         }
 
+        private val privateAccounts by lazy { PrivateMicroGAccounts.create(this, baseContext) }
+
         override fun getSystemService(name: String): Any? = when (name) {
+            Context.ACCOUNT_SERVICE -> if (microGSettings) privateAccounts else super.getSystemService(name)
             LAYOUT_INFLATER_SERVICE -> guestInflater
             // A Dialog takes its manager here and the platform casts it to
             // WindowManagerImpl inside Window.setWindowManager, so this answers
@@ -2271,7 +2274,7 @@ class GuestLauncher(
         val builtForXLarge = screens and ApplicationInfo.FLAG_SUPPORTS_XLARGE_SCREENS != 0 &&
             (targetSdk < Build.VERSION_CODES.GINGERBREAD || screens and SMALLER_SCREENS == 0)
         stage(LaunchStage.NATIVE)
-        val native = nativeLibraries(apkPath, preferHost = page == MicroGPage.SETTINGS)
+        val native = nativeLibraries(apkPath, preferHost = page?.privateActivity == true)
         // The directory the archive's libraries really live in on this host:
         // the guest's extracted images, or the 64-bit copies this process runs.
         // It is reported as nativeLibraryDir, because a guest checks for a
@@ -2572,7 +2575,7 @@ class GuestLauncher(
             prepared.libraryDir,
             hostToken,
             prepared.packageName,
-            microGSettings = page == MicroGPage.SETTINGS,
+            microGSettings = page?.privateActivity == true,
             startGuest = { startGuestActivity(it, -1) },
         )
         // The archive's own libraries are mapped here and not on the thread that
@@ -2650,6 +2653,13 @@ class GuestLauncher(
         // attachBaseContext decrypts the real dex and appends it to the loader
         // this context answers getClassLoader() with, so the activity class
         // exists only after the Application has run.
+        if (context.microGSettings) {
+            // Fail closed before GmsCore starts if the platform facade is unavailable.
+            context.getSystemService(Context.ACCOUNT_SERVICE)
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                android.webkit.WebView.setDataDirectorySuffix("armbat_private_microg")
+            }
+        }
         val application = guestApplication(prepared, context)
         // A protector appends its dex while the Application runs, so the pass
         // above found no classes in it and left every native method of the
@@ -3322,7 +3332,8 @@ class GuestLauncher(
             // The host owns the real window. Keep child activities protected
             // and follow the verified settings activity's own capture policy.
             val secure = WindowManager.LayoutParams.FLAG_SECURE
-            if (hosted.info.name != MicroGPage.SETTINGS.activity) {
+            if (hosted.info.name != MicroGPage.SETTINGS.activity ||
+                session?.prepared?.name != MicroGPage.SETTINGS.activity) {
                 host.window.addFlags(secure)
             } else {
                 fun syncCapturePolicy() {
@@ -4591,7 +4602,7 @@ class GuestLauncher(
         ) ?: return null
         val activities = archive.activities ?: return null
         if (page != null) {
-            if (page != MicroGPage.SETTINGS) return null
+            if (!page.privateActivity) return null
             val installed = MicroGComponents.active(host) ?: return null
             if (installed.source != MicroGComponents.Source.PRIVATE ||
                 installed.gms.absolutePath != apkPath ||

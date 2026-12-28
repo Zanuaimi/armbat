@@ -536,6 +536,8 @@ object MicroGComponents {
     suspend fun delete(context: Context) = withContext(Dispatchers.IO) {
         synchronized(stateLock) {
             removePendingLocked(context)
+            PrivateMicroGAccounts.delete(context)
+            File(context.applicationInfo.dataDir, "app_webview_armbat_private_microg").deleteRecursively()
             root(context).deleteRecursively()
             File(context.filesDir, "microg-runtime").deleteRecursively()
             File(context.codeCacheDir, "microg").deleteRecursively()
