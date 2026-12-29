@@ -40,6 +40,7 @@ class GuestServices(
     private val context: Context,
     private val loader: ClassLoader,
     private val packageName: String,
+    private val contextForService: ((String) -> Context)? = null,
     private val application: () -> Application?,
 ) {
     private class Instance(val name: String, val service: Service) {
@@ -273,7 +274,7 @@ class GuestServices(
         val method = ContextWrapper::class.java
             .getDeclaredMethod("attachBaseContext", Context::class.java)
         method.isAccessible = true
-        method.invoke(service, context)
+        method.invoke(service, contextForService?.invoke(name) ?: context)
         field(service, "mClassName", name)
         application()?.let { field(service, "mApplication", it) }
     }
@@ -315,3 +316,13 @@ class GuestServices(
         const val TAG = "Armbat"
     }
 }
+
+internal fun usesPrivateLoginContext(
+    privateSettings: Boolean,
+    guestPackage: String,
+    archivePackage: String?,
+    service: String,
+): Boolean = privateSettings &&
+    guestPackage == PlayGamesSignIn.PACKAGE &&
+    archivePackage == guestPackage &&
+    service == "org.microg.gms.droidguard.core.DroidGuardService"

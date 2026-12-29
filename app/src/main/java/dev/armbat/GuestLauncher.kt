@@ -488,13 +488,12 @@ class GuestLauncher(
         private val hostServiceConnections =
             ConcurrentHashMap<ServiceConnection, HostServiceConnection>()
 
-        // Match MicroGRuntime for private GmsCore services. Android's process
-        // list describes the container, while GuestPackageManager knows the
-        // packages hosted under this UID. Keep the activity's services intact.
-        private fun serviceContext(): Context {
-            if (!microGSettings || guestPackage != PlayGamesSignIn.PACKAGE ||
-                guestArchive?.packageName != guestPackage
-            ) return this
+        // Only the private login broker needs archive-based caller resolution.
+        // Other services still need the host ActivityManager for normal work.
+        private fun serviceContext(service: String): Context {
+            if (!usesPrivateLoginContext(microGSettings, guestPackage, guestArchive?.packageName, service)) {
+                return this
+            }
             return object : ContextWrapper(this) {
                 override fun getSystemService(name: String): Any? =
                     if (name == Context.ACTIVITY_SERVICE) null else super.getSystemService(name)
@@ -503,9 +502,10 @@ class GuestLauncher(
 
         private val guestServices: GuestServices
             get() = guestServicesHosted ?: GuestServices(
-                serviceContext(),
+                this,
                 guestLoader,
                 guestPackage,
+                contextForService = ::serviceContext,
             ) { guestApplication }.also { guestServicesHosted = it }
 
         /** Ends the services the guest left running, before its world goes. */

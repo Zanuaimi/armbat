@@ -16,6 +16,18 @@ class MicroGProviderTest {
     )
 
     @Test
+    fun onlyPrivateLoginBrokerUsesArchiveCallerResolution() {
+        val gms = "com.google.android.gms"
+        val broker = "org.microg.gms.droidguard.core.DroidGuardService"
+        assertTrue(usesPrivateLoginContext(true, gms, gms, broker))
+        assertFalse(usesPrivateLoginContext(false, gms, gms, broker))
+        assertFalse(usesPrivateLoginContext(true, gms, null, broker))
+        assertFalse(usesPrivateLoginContext(true, gms, "other", broker))
+        assertFalse(usesPrivateLoginContext(true, "other", "other", broker))
+        assertFalse(usesPrivateLoginContext(true, gms, gms, "org.microg.gms.games.GamesService"))
+    }
+
+    @Test
     fun onlyTheSelectedDeviceAuthenticatorCanManageAccounts() {
         assertTrue(device.ownsAccounts("org.microg.gms"))
         assertFalse(device.ownsAccounts(null))
