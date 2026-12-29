@@ -20,6 +20,11 @@ internal class GuestParentLoader(private val container: ClassLoader, apks: List<
     private val hidden = apks.map { "jar:${File(it).toURI()}!/" }
 
     override fun loadClass(name: String, resolve: Boolean): Class<*> {
+        // Account storage is a host implementation detail, never a guest
+        // compatibility helper. Include its nested implementation classes.
+        if (name == PRIVATE_ACCOUNTS || name.startsWith(PRIVATE_ACCOUNTS + "$")) {
+            throw ClassNotFoundException(name)
+        }
         val type = container.loadClass(name)
         // A shared library, org.apache.http for one, has a loader of its own.
         if (type.classLoader === container && !name.startsWith(HELPERS)) {
@@ -45,6 +50,7 @@ internal class GuestParentLoader(private val container: ClassLoader, apks: List<
     }
 
     private companion object {
+        const val PRIVATE_ACCOUNTS = "dev.armbat.PrivateMicroGAccounts"
         const val HELPERS = "dev.armbat."
     }
 }

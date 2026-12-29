@@ -44,7 +44,9 @@ enum class MicroGPage(val label: Int, val activity: String, val action: String) 
     SETTINGS(R.string.microg_open_settings, "org.microg.gms.ui.MainSettingsActivity", Intent.ACTION_MAIN),
     LOGIN(R.string.microg_add_account, "", Settings.ACTION_ADD_ACCOUNT),
     ACCOUNTS(R.string.microg_manage_accounts, "org.microg.gms.accountsettings.ui.LoaderActivity",
-        "com.google.android.gms.accountsettings.action.VIEW_SETTINGS"),
+        "com.google.android.gms.accountsettings.action.VIEW_SETTINGS");
+
+    val privateActivity: Boolean get() = this == SETTINGS
 }
 
 /** The microG screen for the optional user-started download. */
@@ -402,7 +404,7 @@ private fun MicroGPages(current: MicroGComponents.Installed, enabled: Boolean) {
     var message by remember(current) { mutableStateOf<Int?>(null) }
     val focused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
     val accounts = remember(current, focused) {
-        MicroGComponents.canManageAccounts(context, current)
+        MicroGComponents.deviceAccounts(context, current)
     }
     Spacer(Modifier.height(16.dp))
     MicroGSectionLabel(stringResource(R.string.microg_accounts))
@@ -411,24 +413,25 @@ private fun MicroGPages(current: MicroGComponents.Installed, enabled: Boolean) {
             Spacer(Modifier.height(12.dp))
             Text(
                 when {
+                    accounts != null -> stringResource(R.string.microg_device_accounts, accounts.gmsPackageName)
                     current.source == MicroGComponents.Source.PRIVATE ->
                         stringResource(R.string.microg_private_accounts)
-                    !accounts -> stringResource(R.string.microg_no_authenticator)
-                    else -> stringResource(R.string.microg_device_accounts, current.gmsPackageName)
+                    else -> stringResource(R.string.microg_no_authenticator)
                 },
                 color = HoloDim, fontSize = 13.sp, lineHeight = 19.sp,
             )
         }
         val settings = page == MicroGPage.SETTINGS
+        if (!settings && accounts == null) continue
         Spacer(Modifier.height(8.dp))
-        MicroGActionButton(stringResource(page.label), enabled && (settings || accounts),
+        MicroGActionButton(stringResource(page.label), enabled,
             Modifier.fillMaxWidth()) {
             message = null
             // The user may have replaced or removed microG while this page
             // was in the background. Never switch account providers silently.
             val active = MicroGComponents.active(context)
             if (!current.sameProvider(active) ||
-                (!settings && !MicroGComponents.canManageAccounts(context, current))
+                (!settings && accounts?.sameProvider(MicroGComponents.deviceAccounts(context, current)) != true)
             ) {
                 message = R.string.microg_page_failed
                 return@MicroGActionButton
@@ -452,8 +455,9 @@ private fun MicroGPages(current: MicroGComponents.Installed, enabled: Boolean) {
                         GuestActivity.start(context, current.gms.absolutePath,
                             context.getString(page.label), iconPath = null, page = page)
                     else -> {
+                        val target = if (settings) current else accounts ?: return@MicroGActionButton
                         context.startActivity(Intent(page.action)
-                            .setClassName(current.gmsPackageName, page.activity))
+                            .setClassName(target.gmsPackageName, page.activity))
                     }
                 }
             } catch (_: IllegalStateException) {

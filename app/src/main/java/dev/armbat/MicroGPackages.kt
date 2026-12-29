@@ -26,6 +26,7 @@ class MicroGPackages private constructor(
     private val base: PackageManager,
     private val hostIdentity: ApplicationInfo,
     private val archives: Map<String, Archive>,
+    internal val privateInstall: Boolean,
 ) {
 
     private class Archive(
@@ -268,7 +269,8 @@ class MicroGPackages private constructor(
                     MicroGStorage(context.filesDir, guest, asset.packageName),
                 )
             }
-            return MicroGPackages(hostPackage, base, hostIdentity, map)
+            return MicroGPackages(hostPackage, base, hostIdentity, map,
+                installed.source == MicroGComponents.Source.PRIVATE)
         }
 
         private val officialCertificate: X509Certificate by lazy {

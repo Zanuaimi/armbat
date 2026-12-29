@@ -107,9 +107,13 @@ class GuestLauncher(
         parent: ClassLoader,
         private val apkPath: String,
         private val hostImage: Boolean,
+        archivePackage: String,
     ) : DexClassLoader(dexPath, optimizedDirectory, libraryPath, parent) {
         private val archive: String = File(apkPath).toURI().toURL().toString()
         private val parentLoader: ClassLoader = parent
+        val legacyGamesStrings by lazy {
+            needsLegacyGamesStrings(archivePackage) { archiveClass(it, false) }
+        }
 
         /**
          * The dex a protector decrypted in memory, if it never reached this
@@ -176,6 +180,12 @@ class GuestLauncher(
             try {
                 return super.loadClass(name, resolve)
             } catch (missing: ClassNotFoundException) {
+                // Tons of Guns bundles GooglePlayServicesUtil without its
+                // generated string table. Prefer the game's class if present.
+                if (name == LEGACY_GAMES_STRINGS && memoryLoader == null && legacyGamesStrings) {
+                    ArmbatLog.i("Armbat", "Using legacy Play Games dialog strings")
+                    return com.google.android.gms.`R$string`::class.java
+                }
                 // A protector can decrypt its real dex into memory and hand it
                 // to the runtime through internals this ART no longer has (see
                 // recoverProtectorDex). Those classes never appear in the path
@@ -297,8 +307,31 @@ class GuestLauncher(
         private val guestLibraryDir: String?,
         private val guestToken: IBinder?,
         private val guestPackage: String,
+        val microGSettings: Boolean,
         private val startGuest: (Intent) -> Boolean,
-    ) : ContextWrapper(base) {
+    ) : ContextWrapper(base), GuestDialogResources {
+        private var dialogConfig: android.content.res.Configuration? = null
+        private var dialogAssets: Resources? = null
+
+        @Synchronized
+        override fun dialogResources(): Resources? {
+            if (microGSettings || !needsDialogScaling(
+                    guestResources.displayMetrics.densityDpi,
+                    baseContext.resources.displayMetrics.densityDpi,
+                )) return null
+            // A separate asset manager keeps the virtual display configuration
+            // intact. Use the current host configuration on each dialog launch.
+            val config = baseContext.resources.configuration
+            if (config == dialogConfig) return dialogAssets
+            val resources = ApkResources.of(
+                baseContext, guestApkPath,
+                legacyGamesStrings = (guestLoader as? GuestClassLoader)?.legacyGamesStrings == true,
+            ) ?: return null
+            dialogConfig = android.content.res.Configuration(config)
+            dialogAssets = resources
+            return resources
+        }
+
         private var guestTheme: Resources.Theme? = null
 
         /**
@@ -393,7 +426,10 @@ class GuestLauncher(
          * the platform would answer both from the container's manifest.
          */
         private val microGPackages: MicroGPackages? by lazy {
-            MicroGPackages.create(baseContext, baseContext.packageManager, baseContext.packageName, guestPackage)
+            // Settings runs GmsCore as the guest. Its own providers and
+            // services must use that application's loader and context.
+            if (microGSettings) null
+            else MicroGPackages.create(baseContext, baseContext.packageManager, baseContext.packageName, guestPackage)
         }
 
         private val guestPackageManager: GuestPackageManager by lazy {
@@ -440,6 +476,10 @@ class GuestLauncher(
          * part of the guest world, not of the container.
          */
         private var guestServicesHosted: GuestServices? = null
+        private val unavailableGames = UnavailableGamesBindings(guestPackage)
+        private val privateGames by lazy {
+            PrivateGamesBindings(baseContext as Activity, guestPackage, unavailableGames) { microGRuntime }
+        }
 
         /**
          * Host bindings registered through [HostServiceConnection], keyed by
@@ -448,11 +488,24 @@ class GuestLauncher(
         private val hostServiceConnections =
             ConcurrentHashMap<ServiceConnection, HostServiceConnection>()
 
+        // Only the private login broker needs archive-based caller resolution.
+        // Other services still need the host ActivityManager for normal work.
+        private fun serviceContext(service: String): Context {
+            if (!usesPrivateLoginContext(microGSettings, guestPackage, guestArchive?.packageName, service)) {
+                return this
+            }
+            return object : ContextWrapper(this) {
+                override fun getSystemService(name: String): Any? =
+                    if (name == Context.ACTIVITY_SERVICE) null else super.getSystemService(name)
+            }
+        }
+
         private val guestServices: GuestServices
             get() = guestServicesHosted ?: GuestServices(
                 this,
                 guestLoader,
                 guestPackage,
+                contextForService = ::serviceContext,
             ) { guestApplication }.also { guestServicesHosted = it }
 
         /** Ends the services the guest left running, before its world goes. */
@@ -460,6 +513,8 @@ class GuestLauncher(
             if (microGRuntimeDelegate.isInitialized()) {
                 microGRuntimeDelegate.value?.destroy()
             }
+            privateGames.close()
+            unavailableGames.clear()
             guestServicesHosted?.destroyAll()
         }
 
@@ -666,7 +721,10 @@ class GuestLauncher(
          * inflated with the archive's resources instead of the container's.
          */
         private val guestInflater: android.view.LayoutInflater by lazy {
-            android.view.LayoutInflater.from(baseContext).cloneInContext(this)
+            // A clone retains its source activity's factories. Let GmsCore's
+            // AppCompatActivity install its own FragmentContainerView factory.
+            val source = if (microGSettings) baseContext.applicationContext else baseContext
+            android.view.LayoutInflater.from(source).cloneInContext(this)
         }
 
         /**
@@ -684,7 +742,10 @@ class GuestLauncher(
             }.getOrNull()
         }
 
+        private val privateAccounts by lazy { PrivateMicroGAccounts.create(this, baseContext) }
+
         override fun getSystemService(name: String): Any? = when (name) {
+            Context.ACCOUNT_SERVICE -> if (microGSettings) privateAccounts else super.getSystemService(name)
             LAYOUT_INFLATER_SERVICE -> guestInflater
             // A Dialog takes its manager here and the platform casts it to
             // WindowManagerImpl inside Window.setWindowManager, so this answers
@@ -1131,7 +1192,33 @@ class GuestLauncher(
             }
         }
 
+        private val privateServices by lazy {
+            ArchiveComponents(baseContext.packageManager, guestApkPath, guestResources, guestPackage) {
+                android.content.pm.ApplicationInfo(guestApplicationInfo)
+            }
+        }
+
+        // GmsCore binds its own broker by action and package. Android would
+        // resolve that pair to the device installation under a different UID.
+        private fun bindPrivateService(service: Intent, conn: ServiceConnection, flags: Int): Boolean {
+            val target = runCatching {
+                val archive = privateServices
+                val info = archive.query(archive.services, service, 0).firstOrNull()?.serviceInfo
+                    ?: return@runCatching null
+                Intent(service).setClassName(guestPackage, info.name)
+            }.getOrNull()
+            if (target == null) {
+                ArmbatLog.w("Armbat", "Private microG service unavailable; device fallback blocked")
+                return false
+            }
+            ArmbatLog.i("Armbat", "Private microG bind: ${target.component?.className}")
+            return guestServices.bind(target, conn, flags, preserveAction = true)
+        }
+
         override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean {
+            if (microGSettings && (service.component?.packageName ?: service.`package`) == guestPackage) {
+                return bindPrivateService(service, conn, flags)
+            }
             val playGames = PlayGamesSignIn.service(
                 service.component?.packageName ?: service.`package`,
                 service.component?.className, service.action,
@@ -1139,9 +1226,26 @@ class GuestLauncher(
             // The provider must create its own sign-in PendingIntent. Its
             // GamesSignInActivity is private and cannot be started directly.
             if (playGames && microGTargets(service)) {
-                val selected = MicroGComponents.active(baseContext) ?: return false
-                if (!PlayGamesSignIn.available(baseContext, selected)) return false
-                return bindHostService(service, conn, flags)
+                if (unavailableGames.contains(conn)) return true
+                if (microGPackages?.privateInstall == true) {
+                    return privateGames.bind(service, conn, flags)
+                }
+                val selected = MicroGComponents.active(baseContext)
+                val available = selected != null && PlayGamesSignIn.available(baseContext, selected)
+                return PlayGamesSignIn.connect(
+                    available,
+                    bindDevice = {
+                        val target = if (service.component == null && service.`package` == null) {
+                            Intent(service).setPackage(PlayGamesSignIn.PACKAGE)
+                        } else service
+                        bindHostService(target, conn, flags)
+                    },
+                    unavailable = {
+                        // Never register the same connection with both hosts.
+                        if (hostServiceConnections.containsKey(conn)) false
+                        else unavailableGames.bind(service, conn)
+                    },
+                )
             }
             if (microGTargets(service)) {
                 if (microGRuntime?.bindService(service, conn, flags) == true) return true
@@ -1178,6 +1282,7 @@ class GuestLauncher(
         }
 
         override fun unbindService(conn: ServiceConnection) {
+            if (privateGames.unbind(conn) || unavailableGames.unbind(conn)) return
             if (microGRuntimeDelegate.isInitialized() &&
                 microGRuntimeDelegate.value?.unbindService(conn) == true
             ) {
@@ -1483,14 +1588,25 @@ class GuestLauncher(
             }
         }
 
+        var captureCheck: (() -> Unit)? = null
+        private val captureListener = android.view.ViewTreeObserver.OnPreDrawListener {
+            val root = parent as? ViewGroup
+            if (isEnabled && root != null && root.getChildAt(root.childCount - 1) === this) {
+                captureCheck?.invoke()
+            }
+            true
+        }
+
         override fun onAttachedToWindow() {
             super.onAttachedToWindow()
+            if (captureCheck != null) viewTreeObserver.addOnPreDrawListener(captureListener)
             val observer = viewTreeObserver
             observing = observer
             observer.addOnPreDrawListener(preDraw)
         }
 
         override fun onDetachedFromWindow() {
+            if (captureCheck != null) viewTreeObserver.removeOnPreDrawListener(captureListener)
             observing?.removeOnPreDrawListener(preDraw)
             observing = null
             super.onDetachedFromWindow()
@@ -1697,6 +1813,7 @@ class GuestLauncher(
         val activity: Activity,
         val window: Window,
         val frame: GuestFrame,
+        val microGSettings: Boolean,
         /** The code the caller asked for this activity's result with. */
         val requestCode: Int,
     ) {
@@ -2203,7 +2320,7 @@ class GuestLauncher(
         val builtForXLarge = screens and ApplicationInfo.FLAG_SUPPORTS_XLARGE_SCREENS != 0 &&
             (targetSdk < Build.VERSION_CODES.GINGERBREAD || screens and SMALLER_SCREENS == 0)
         stage(LaunchStage.NATIVE)
-        val native = nativeLibraries(apkPath)
+        val native = nativeLibraries(apkPath, preferHost = page?.privateActivity == true)
         // The directory the archive's libraries really live in on this host:
         // the guest's extracted images, or the 64-bit copies this process runs.
         // It is reported as nativeLibraryDir, because a guest checks for a
@@ -2241,6 +2358,7 @@ class GuestLauncher(
             ),
             apkPath,
             native.host,
+            archivePackage,
         )
         // The screen the guest is going to draw on is fixed here, before its
         // resources exist: an archive layouts its interface from the screen the
@@ -2269,7 +2387,9 @@ class GuestLauncher(
         // A failed attach is fatal: serving the container's own resources would
         // hand the guest the wrong package's assets and hide the real reason
         // behind a screen that never loads.
-        val resources = ApkResources.of(host, apkPath, screen)
+        val resources = ApkResources.of(
+            host, apkPath, screen, legacyGamesStrings = loader.legacyGamesStrings,
+        )
             ?: error("apk resources not attached: $apkPath")
         val archivePackageInfo = runCatching {
             host.packageManager.getPackageArchiveInfo(
@@ -2501,6 +2621,7 @@ class GuestLauncher(
             prepared.libraryDir,
             hostToken,
             prepared.packageName,
+            microGSettings = page?.privateActivity == true,
             startGuest = { startGuestActivity(it, -1) },
         )
         // The archive's own libraries are mapped here and not on the thread that
@@ -2578,6 +2699,13 @@ class GuestLauncher(
         // attachBaseContext decrypts the real dex and appends it to the loader
         // this context answers getClassLoader() with, so the activity class
         // exists only after the Application has run.
+        if (context.microGSettings) {
+            // Fail closed before GmsCore starts if the platform facade is unavailable.
+            context.getSystemService(Context.ACCOUNT_SERVICE)
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                android.webkit.WebView.setDataDirectorySuffix("armbat_private_microg")
+            }
+        }
         val application = guestApplication(prepared, context)
         // A protector appends its dex while the Application runs, so the pass
         // above found no classes in it and left every native method of the
@@ -3043,7 +3171,9 @@ class GuestLauncher(
         // are off by its height. The platform's own NoTitleBar style is applied
         // last, after the archive's theme, so no theme of an archive can put the
         // bar back.
-        context.theme.applyStyle(android.R.style.Theme_NoTitleBar, true)
+        if (!context.microGSettings) {
+            context.theme.applyStyle(android.R.style.Theme_NoTitleBar, true)
+        }
         attachBaseContext(activity, context)
         attachFragments(activity)
         field(activity, "mResources", prepared.resources)
@@ -3100,6 +3230,12 @@ class GuestLauncher(
         // owns the theme, and the window's inflater and every view it creates
         // read the theme from there.
         val window = newWindow(activity)
+        if (context.microGSettings) {
+            // Mirror Activity.attach: after AppCompat's public factory declines
+            // a view, FragmentActivity must get a chance to inflate the named
+            // NavHostFragment before the generic view constructor runs.
+            field(window.layoutInflater, "mPrivateFactory", activity)
+        }
         // The platform builds the decor layout from the window style, and the
         // style is read from the theme: asking for the feature as well is what
         // keeps the decor from installing an action bar even when the archive's
@@ -3143,7 +3279,7 @@ class GuestLauncher(
         // behind it. Registered first, the same finish() becomes the ordinary
         // "finish while creating" the queue already supports.
         val frame = GuestFrame(host, session.virtualWidth, session.virtualHeight, activity)
-        val hosted = Hosted(hostedInfo(archive), activity, window, frame, request.requestCode)
+        val hosted = Hosted(hostedInfo(archive), activity, window, frame, context.microGSettings, request.requestCode)
         session.stack.addLast(hosted)
         try {
             lifecycle(activity, "onCreate", null)
@@ -3176,8 +3312,15 @@ class GuestLauncher(
         }
     }
 
-    private fun resumeHosted(hosted: Hosted) {
+    private fun resumeActivity(hosted: Hosted) {
         lifecycle(hosted.activity, "onResume")
+        // FragmentActivity resumes its fragments in onPostResume. microG waits
+        // for that state before populating the device profile preference.
+        if (hosted.microGSettings) lifecycle(hosted.activity, "onPostResume")
+    }
+
+    private fun resumeHosted(hosted: Hosted) {
+        resumeActivity(hosted)
         hosted.resumed = true
         ArmbatLog.i(TAG, "lifecycle: onResume returned")
         // The guest activity is a child of the host, so its orientation request
@@ -3228,9 +3371,50 @@ class GuestLauncher(
         }
     }
 
+    // microG's login_assistant.xml fixes the footer to light grey even when
+    // AppCompat supplies light button labels. Keep the original state lists
+    // and ripples, and never recolor web content or other activities.
+    private fun adjustLoginFooter(activity: Activity) {
+        fun button(name: String): android.widget.Button? {
+            val id = activity.resources.getIdentifier(name, "id", PlayGamesSignIn.PACKAGE)
+            if (id == 0) return null
+            return activity.findViewById<View>(id) as? android.widget.Button
+        }
+        val back = button("back_button") ?: return
+        val next = button("next_button") ?: return
+        val footer = back.parent as? ViewGroup ?: return
+        if (next.parent !== footer) return
+        val background = footer.background as? android.graphics.drawable.ColorDrawable ?: return
+        if (background.color != 0xffe4e7e9.toInt()) return
+        if (listOf(back, next).all { android.graphics.Color.luminance(it.textColors.defaultColor) > 0.45f }) {
+            footer.setBackgroundColor(0xff202124.toInt())
+        }
+    }
+
     /** Puts the activity's decor into the host and makes it the visible one. */
     private fun settle(hosted: Hosted) {
         val frame = hosted.frame
+        if (hosted.microGSettings) {
+            if (hosted.info.name == "org.microg.gms.auth.login.LoginActivity") {
+                adjustLoginFooter(hosted.activity)
+            }
+            // The host owns the real window. Keep child activities protected
+            // and follow the verified settings activity's own capture policy.
+            val secure = WindowManager.LayoutParams.FLAG_SECURE
+            if (hosted.info.name != MicroGPage.SETTINGS.activity ||
+                session?.prepared?.name != MicroGPage.SETTINGS.activity) {
+                host.window.addFlags(secure)
+            } else {
+                fun syncCapturePolicy() {
+                    val flags = hosted.window.attributes.flags and secure
+                    if ((host.window.attributes.flags and secure) != flags) {
+                        host.window.setFlags(flags, secure)
+                    }
+                }
+                syncCapturePolicy()
+                frame.captureCheck = { syncCapturePolicy() }
+            }
+        }
         // The guest decor is not a window of its own, so the host's system bar
         // insets must not reach it: they would shift its content down inside
         // the virtual area while the guest still hit-tests from 0.
@@ -3672,6 +3856,12 @@ class GuestLauncher(
      */
     private val hostToken: IBinder? by lazy { GuestNatives.activityToken(host) }
 
+    private fun launchError(error: Throwable, page: MicroGPage?): String {
+        val detail = if (page == null) error else
+            generateSequence(error) { it.cause }.take(10).last()
+        return "${detail.javaClass.simpleName}: ${detail.message ?: host.getString(R.string.error_no_message)}"
+    }
+
     /**
      * Starts an archive. Reading the archive's dex happens on a worker thread
      * (a cold run rewrites it for seconds); the guest's native world, its
@@ -3707,7 +3897,7 @@ class GuestLauncher(
                 prepared = prepare(apkPath, page)
             } catch (error: Throwable) {
                 ArmbatLog.e(TAG, "guest launch failed", error)
-                failure = "${error.javaClass.simpleName}: ${error.message ?: host.getString(R.string.error_no_message)}"
+                failure = launchError(error, page)
             }
             val ready = prepared
             host.runOnUiThread {
@@ -3729,7 +3919,7 @@ class GuestLauncher(
                 } catch (error: Throwable) {
                     ArmbatLog.e(TAG, "guest launch failed", error)
                     host.window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
-                    "${error.javaClass.simpleName}: ${error.message ?: host.getString(R.string.error_no_message)}"
+                    launchError(error, page)
                 })
             }
         }, "armbat-launch").start()
@@ -3851,7 +4041,7 @@ class GuestLauncher(
         val start = android.os.SystemClock.uptimeMillis()
         var failure: Throwable? = null
         try {
-            lifecycle(hosted.activity, "onResume")
+            resumeActivity(hosted)
         } catch (error: Throwable) {
             failure = error
         }
@@ -4481,7 +4671,7 @@ class GuestLauncher(
         ) ?: return null
         val activities = archive.activities ?: return null
         if (page != null) {
-            if (page != MicroGPage.SETTINGS) return null
+            if (!page.privateActivity) return null
             val installed = MicroGComponents.active(host) ?: return null
             if (installed.source != MicroGComponents.Source.PRIVATE ||
                 installed.gms.absolutePath != apkPath ||
@@ -4548,7 +4738,7 @@ class GuestLauncher(
             ?: info.applicationInfo?.metaData?.getString(META_LIB_NAME)
     }
 
-    private fun nativeLibraries(apkPath: String): NativeLibraries {
+    private fun nativeLibraries(apkPath: String, preferHost: Boolean): NativeLibraries {
         // Android picks one ABI directory per application: armeabi-v7a when the
         // archive has one, armeabi otherwise. An archive built before the v7a
         // ABI existed still runs here, and System.loadLibrary has to find a
@@ -4572,8 +4762,10 @@ class GuestLauncher(
             }
         }
         val arm32 = byAbi["lib/armeabi-v7a/"] ?: byAbi["lib/armeabi/"]
-        if (arm32 == null) {
-            val arm64 = byAbi[ARM64_ABI]
+        // The verified settings APK can ship both ABIs. Match the hosted
+        // microG runtime's arm64 libraries instead of loading game stubs.
+        val arm64 = byAbi[ARM64_ABI]
+        if (arm32 == null || (preferHost && !arm64.isNullOrEmpty())) {
             return if (arm64.isNullOrEmpty()) {
                 NativeLibraries(null, false)
             } else {
@@ -5185,3 +5377,15 @@ private fun compatibleDisplay(resources: Resources): Display? = runCatching {
  */
 internal fun guestPreferenceName(guestPackage: String, name: String): String =
     "guest.$guestPackage.$name"
+
+internal const val LEGACY_GAMES_STRINGS = "com.google.android.gms.R\$string"
+
+internal fun needsLegacyGamesStrings(packageName: String, lookup: (String) -> Class<*>): Boolean {
+    if (packageName != "com.glu.tonsguns") return false
+    return try {
+        lookup(LEGACY_GAMES_STRINGS)
+        false
+    } catch (_: ClassNotFoundException) {
+        true
+    }
+}

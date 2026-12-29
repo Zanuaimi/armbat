@@ -16,12 +16,33 @@ class MicroGProviderTest {
     )
 
     @Test
+    fun onlyPrivateLoginBrokerUsesArchiveCallerResolution() {
+        val gms = "com.google.android.gms"
+        val broker = "org.microg.gms.droidguard.core.DroidGuardService"
+        assertTrue(usesPrivateLoginContext(true, gms, gms, broker))
+        assertFalse(usesPrivateLoginContext(false, gms, gms, broker))
+        assertFalse(usesPrivateLoginContext(true, gms, null, broker))
+        assertFalse(usesPrivateLoginContext(true, gms, "other", broker))
+        assertFalse(usesPrivateLoginContext(true, "other", "other", broker))
+        assertFalse(usesPrivateLoginContext(true, gms, gms, "org.microg.gms.games.GamesService"))
+    }
+
+    @Test
     fun onlyTheSelectedDeviceAuthenticatorCanManageAccounts() {
         assertTrue(device.ownsAccounts("org.microg.gms"))
         assertFalse(device.ownsAccounts(null))
         assertFalse(device.ownsAccounts("com.google.android.gms"))
         val hosted = device.copy(source = MicroGComponents.Source.PRIVATE)
         assertFalse(hosted.ownsAccounts(hosted.gmsPackageName))
+    }
+
+    @Test
+    fun privateSettingsCanShowASeparateDeviceProviderWithoutSwitchingDeviceVariants() {
+        val hosted = device.copy(source = MicroGComponents.Source.PRIVATE)
+        assertTrue(hosted.acceptsAccountProvider(device))
+        assertFalse(hosted.acceptsAccountProvider(hosted))
+        assertTrue(device.acceptsAccountProvider(device.copy()))
+        assertFalse(device.acceptsAccountProvider(device.copy(gmsPackageName = "com.google.android.gms")))
     }
 
     @Test

@@ -39,6 +39,7 @@ object ApkResources {
         path: String,
         screen: Screen? = null,
         localized: Boolean = true,
+        legacyGamesStrings: Boolean = false,
     ): Resources? = runCatching {
         // `localized = false` clears the language before the table is built.
         // Only an icon asks for that; see [icon].
@@ -106,7 +107,19 @@ object ApkResources {
             setWindowBounds(configuration, screen.width, screen.height)
         }
         @Suppress("DEPRECATION")
-        val resources = Resources(assets, metrics, configuration)
+        val resources = if (legacyGamesStrings) {
+            val unavailable = context.getText(R.string.play_games_sign_in_unavailable)
+            object : Resources(assets, metrics, configuration) {
+                override fun getText(id: Int): CharSequence {
+                    if (id != com.google.android.gms.`R$string`.UNAVAILABLE) return super.getText(id)
+                    return unavailable
+                }
+
+                override fun getText(id: Int, def: CharSequence?): CharSequence =
+                    if (id == com.google.android.gms.`R$string`.UNAVAILABLE) unavailable
+                    else super.getText(id, def)
+            }
+        } else Resources(assets, metrics, configuration)
         if (screen != null) {
             // A compatible display reads its metrics from the Resources' own
             // DisplayAdjustments: the window bounds give the virtual pixel

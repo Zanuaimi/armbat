@@ -26,8 +26,15 @@ internal object PlayGamesSignIn {
         }
     }
 
+    // Legacy clients wait for a broker reply even after bindService returns
+    // false. Use the failure broker only if no device bind was accepted.
+    inline fun connect(available: Boolean, bindDevice: () -> Boolean, unavailable: () -> Boolean): Boolean =
+        (available && bindDevice()) || unavailable()
+
     fun service(pkg: String?, component: String?, action: String?): Boolean {
-        if (pkg != PACKAGE) return false
+        // Older clients bind by action alone. Only the two known actions
+        // below may be resolved without an explicit package.
+        if (pkg != PACKAGE && (pkg != null || component != null)) return false
         return when (component) {
             null -> action == "com.google.android.gms.games.service.START" ||
                 action == "com.google.android.gms.games.internal.connect.service.START"
